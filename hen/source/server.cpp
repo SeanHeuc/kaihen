@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
+#include <new>
+#include <switch/arm/counter.h>
 #include "server.hpp"
 #include "log.hpp"
+#include "plugin_image.hpp"
+#include "../../common/sd_writer.hpp"
 
 namespace {
 
@@ -9,6 +13,18 @@ namespace {
 constexpr u32 MigrationServiceSpace = 1;
 /// How long the loop sleeps when no request is waiting.
 constexpr u64 IdleSleepNs = 1000000;
+/// How long a plugin action waits for a game launch or the installation of
+/// LayeredFS to finish.
+constexpr u64 ActionWaitNs = 10000000000;
+/// How many process IDs after HEN's own can belong to the plugins that the
+/// bootstrap started.
+constexpr u64 StartupProcessRange = 128;
+constexpr size_t PluginStatusCapacity = 4096;
+
+bool validPluginName(const HenPluginName& name) {
+    return name.name[0] && std::memchr(name.name, '\0', sizeof(name.name)) &&
+        !std::strpbrk(name.name, "/\\:");
+}
 
 bool isRequest(u32 type) {
     return type == CmifCommandType_Request || type == CmifCommandType_RequestWithContext;
@@ -21,7 +37,7 @@ bool hasBuffers(const HipcMetadata& meta) {
 
 } // namespace
 
-HenServer::HenServer() : layeredfs_(game_, sm_proxy_) {}
+HenServer::HenServer() : layeredfs_(game_, sm_proxy_), launcher_(game_, sm_proxy_) {}
 
 HenServer::~HenServer() {
     // The installation's SD filesystem and RO session came through the FS
@@ -126,9 +142,15 @@ void HenServer::collectWaits(WaitList& waits) const {
     }
 }
 
-/// Advances LayeredFS and game arming between incoming requests.
+/// Advances plugin actions, LayeredFS and game arming between incoming
+/// requests. An action that starts a plugin has the Loader gate and FS's
+/// memory to itself.
 void HenServer::stepBetweenRequests() {
-    if (layeredfs_.step()) {
+    if (!startup_plugins_found_ && game_.started()) {
+        findStartupPlugins();
+    }
+    stepPluginAction();
+    if (!launcher_.ownsGate() && layeredfs_.step()) {
         game_.step();
     }
     svcSleepThread(IdleSleepNs);
@@ -459,6 +481,56 @@ void HenServer::serveHomebrewCommand(const ReceivedRequest& request, u32 index,
         reply.close_copy_after_send = R_SUCCEEDED(reply.result);
         break;
     }
+    case HenHomebrewCommand_RunPluginAction: {
+        HenPluginActionRequest action;
+        if (request.data_size < sizeof(action)) {
+            break;
+        }
+        std::memcpy(&action, request.data, sizeof(action));
+        reply.result = requestPluginAction(action);
+        break;
+    }
+    case HenHomebrewCommand_GetPluginActionStatus:
+        reply.result = 0;
+        reply.setData(pluginActionStatus());
+        break;
+    case HenHomebrewCommand_GetRunningPluginName: {
+        u32 process = 0;
+        if (request.data_size < sizeof(process)) {
+            break;
+        }
+        std::memcpy(&process, request.data, sizeof(process));
+        if (!process) {
+            removeExitedPlugins();
+        }
+        if (process >= process_count_) {
+            reply.result = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+            break;
+        }
+        reply.result = 0;
+        reply.setData(processes_[process].name);
+        break;
+    }
+    case HenHomebrewCommand_GetPluginProcess: {
+        HenPluginName name;
+        if (request.data_size < sizeof(name)) {
+            break;
+        }
+        std::memcpy(&name, request.data, sizeof(name));
+        if (!validPluginName(name)) {
+            break;
+        }
+        const PluginProcess* process = findPluginProcess(name);
+        HenPluginProcess state = {};
+        if (process) {
+            state.process_id = process->process_id;
+            state.state = !process->process_id ? HenPluginState_Unknown :
+                process->closing ? HenPluginState_Closing : HenPluginState_Running;
+        }
+        reply.result = 0;
+        reply.setData(state);
+        break;
+    }
     default:
         reply.result = KAIHEN_RESULT_UNKNOWN_COMMAND;
         break;
@@ -511,6 +583,7 @@ Result HenServer::adoptFilesystemRoot(Handle copied_root) {
         return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
     }
     fs_root_ = copied_root;
+    launcher_.setFilesystemRoot(fs_root_);
 
     // The configuration is read once, before game arming, LayeredFS and the
     // log sink start. A file that cannot be read leaves the defaults.
@@ -532,6 +605,7 @@ Result HenServer::adoptServiceManager(Handle copied_session) {
     sm_session_ = copied_session;
     sm_proxy_.setMaster(sm_session_);
     layeredfs_.setServiceManager(sm_session_);
+    launcher_.setServiceManager(sm_session_);
     return 0;
 }
 
@@ -572,7 +646,8 @@ Result HenServer::adoptPlugin(const HenPluginRecord& plugin, Handle control_sess
 /// that pm:dmnt currently reports. The IPC reply makes the caller's COPY.
 Result HenServer::getCurrentGameProcessHandle(Handle* out_process) {
     *out_process = INVALID_HANDLE;
-    if (!serviceIsActive(pmdmntGetServiceSession())) {
+    // PM may not answer while a plugin's launch holds Loader.
+    if (!serviceIsActive(pmdmntGetServiceSession()) || launcher_.ownsGate()) {
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
     }
 
@@ -636,7 +711,7 @@ Result HenServer::openPlugin(const HenPluginName& name, Handle* out_session) {
 }
 
 void HenServer::removePlugin(u32 index) {
-    svcCloseHandle(plugins_[index].control_session);
+    ounce::closeHandle(&plugins_[index].control_session);
     plugin_count_--;
     for (u32 next = index; next < plugin_count_; next++) {
         plugins_[next] = plugins_[next + 1];
@@ -648,9 +723,247 @@ void HenServer::removePlugin(u32 index) {
 /// count is returned and before a plugin is opened, so a list read between
 /// the two can still name a plugin that exits in the meantime.
 void HenServer::removeExitedPlugins() {
+    // PM may not answer while a launch holds Loader. The list is then
+    // brought up to date by a later request.
+    if (launcher_.ownsGate() || game_.holdsLoader()) {
+        return;
+    }
     for (u32 index = plugin_count_; index > 0; index--) {
         if (!game_.processExists(plugins_[index - 1].process_id)) {
             removePlugin(index - 1);
         }
     }
+    for (u32 index = process_count_; index > 0; index--) {
+        const PluginProcess process = processes_[index - 1];
+        if (process.process_id && !game_.processExists(process.process_id)) {
+            removePluginProcess(process.name);
+        }
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Plugin actions
+//-----------------------------------------------------------------------------
+
+void HenServer::addPluginProcess(const HenPluginName& name, u64 process_id) {
+    if (process_count_ < MaxPluginProcesses) {
+        PluginProcess& process = processes_[process_count_++];
+        process = {};
+        process.name = name;
+        process.process_id = process_id;
+    }
+}
+
+void HenServer::removePluginProcess(const HenPluginName& name) {
+    PluginProcess* process = findPluginProcess(name);
+    if (!process) {
+        return;
+    }
+    ounce::closeHandle(&process->closing_control);
+    const u32 index = static_cast<u32>(process - processes_);
+    process_count_--;
+    for (u32 next = index; next < process_count_; next++) {
+        processes_[next] = processes_[next + 1];
+    }
+    processes_[process_count_] = {};
+}
+
+HenServer::PluginProcess* HenServer::findPluginProcess(const HenPluginName& name) {
+    for (u32 index = 0; index < process_count_; index++) {
+        if (!std::strcmp(processes_[index].name.name, name.name)) {
+            return &processes_[index];
+        }
+    }
+    return nullptr;
+}
+
+/// Finds the processes of the plugins that the bootstrap started. It told
+/// HEN only about those with a service. The others have HEN's program ID and
+/// process IDs after HEN's, in the order of plugin-status.txt. When some have
+/// exited already, the order does not say which are left: their IDs stay zero.
+void HenServer::findStartupPlugins() {
+    startup_plugins_found_ = true;
+    for (u32 index = 0; index < plugin_count_; index++) {
+        addPluginProcess(plugins_[index].name, plugins_[index].process_id);
+    }
+
+    u64 own_program = 0;
+    if (R_FAILED(svcGetInfo(&own_program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0))) {
+        return;
+    }
+    u64 found[MaxPluginProcesses];
+    u32 found_count = 0;
+    for (u64 id = status_.process_id + 1;
+         id <= status_.process_id + StartupProcessRange && found_count < MaxPluginProcesses; id++) {
+        bool listed = false;
+        for (u32 index = 0; index < plugin_count_; index++) {
+            listed = listed || plugins_[index].process_id == id;
+        }
+        u64 program = 0;
+        if (!listed && game_.processExists(id) &&
+            R_SUCCEEDED(pmdmntGetProgramId(&program, id)) && program == own_program) {
+            found[found_count++] = id;
+        }
+    }
+    if (!found_count) {
+        return;
+    }
+
+    char* text = new (std::nothrow) char[PluginStatusCapacity];
+    if (!text) {
+        return;
+    }
+    SdReader reader;
+    u64 size = 0;
+    u64 count = 0;
+    if (R_SUCCEEDED(reader.begin(fs_root_, "/kaihen/plugin-status.txt", &size)) &&
+        R_FAILED(reader.read(text, PluginStatusCapacity, &count))) {
+        count = 0;
+    }
+    const u32 first = process_count_;
+    const char* cursor = text;
+    HenPluginName name = {};
+    while (ounce::nextStartedPlugin(&cursor, text + count, name.name, sizeof(name.name))) {
+        if (!findPluginProcess(name)) {
+            addPluginProcess(name, 0);
+        }
+    }
+    delete[] text;
+    if (process_count_ - first == found_count) {
+        for (u32 index = 0; index < found_count; index++) {
+            processes_[first + index].process_id = found[index];
+        }
+    }
+}
+
+Result HenServer::requestPluginAction(const HenPluginActionRequest& request) {
+    if (!validPluginName(request.name) || request.action < HenPluginAction_Start ||
+        request.action > HenPluginAction_ForceRestart || !std::strcmp(request.name.name, "layeredfs")) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    if (!startup_plugins_found_) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (launcher_.busy() || action_status_.phase == HenPluginActionPhase_Waiting) {
+        return KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+    removeExitedPlugins();
+    const PluginProcess* process = findPluginProcess(request.name);
+    if (process && !process->process_id) {
+        return KAIHEN_RESULT_PLUGIN_UNKNOWN;
+    }
+    if (request.action == HenPluginAction_Start && process) {
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    }
+    const bool starts = PluginLauncher::startsPlugin(request.action);
+    if (!starts && !process) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    if (starts && !process && process_count_ == MaxPluginProcesses) {
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+    action_ = request;
+    action_status_ = {};
+    action_status_.phase = HenPluginActionPhase_Waiting;
+    action_deadline_ = armGetSystemTick() + armNsToTicks(ActionWaitNs);
+    return 0;
+}
+
+HenPluginActionStatus HenServer::pluginActionStatus() const {
+    HenPluginActionStatus status = action_status_;
+    if (launcher_.busy()) {
+        status.stage = launcher_.stage();
+    }
+    return status;
+}
+
+void HenServer::stepPluginAction() {
+    PluginLauncher::Outcome outcome;
+    if (launcher_.takeOutcome(&outcome)) {
+        finishPluginAction(outcome);
+        return;
+    }
+    if (action_status_.phase != HenPluginActionPhase_Waiting) {
+        return;
+    }
+    // Stopping needs no Loader gate.
+    if (!PluginLauncher::startsPlugin(action_.action) ||
+        (game_.gateIsFree() && layeredfs_.canPause())) {
+        beginPluginAction();
+    } else if (armGetSystemTick() >= action_deadline_) {
+        action_status_.phase = HenPluginActionPhase_Finished;
+        action_status_.result = KAIHEN_RESULT_PLUGIN_BUSY;
+    }
+}
+
+/// Takes the plugin out of the service list, so that nothing opens it while
+/// it stops, and starts the action's thread.
+void HenServer::beginPluginAction() {
+    PluginLauncher::Request request = {};
+    request.name = action_.name;
+    request.action = static_cast<HenPluginAction>(action_.action);
+    request.old_control = INVALID_HANDLE;
+    if (PluginProcess* process = findPluginProcess(action_.name)) {
+        request.old_process = process->process_id;
+        request.old_closing = process->closing;
+        request.old_control = process->closing_control;
+        process->closing_control = INVALID_HANDLE;
+    }
+    for (u32 index = 0; index < plugin_count_; index++) {
+        if (!std::strcmp(plugins_[index].name.name, action_.name.name)) {
+            request.old_control = plugins_[index].control_session;
+            plugins_[index].control_session = INVALID_HANDLE;
+            removePlugin(index);
+            break;
+        }
+    }
+    action_status_.phase = HenPluginActionPhase_Running;
+    const Result rc = launcher_.begin(request);
+    if (R_FAILED(rc)) {
+        PluginLauncher::Outcome outcome = {};
+        outcome.request = request;
+        outcome.result = rc;
+        outcome.new_control = INVALID_HANDLE;
+        finishPluginAction(outcome);
+    }
+}
+
+void HenServer::finishPluginAction(const PluginLauncher::Outcome& outcome) {
+    const PluginLauncher::Request& request = outcome.request;
+    if (outcome.stopped) {
+        removePluginProcess(request.name);
+    } else if (outcome.closing || request.old_closing) {
+        Handle control = request.old_control;
+        if (PluginProcess* process = findPluginProcess(request.name)) {
+            process->closing = true;
+            process->closing_control = control;
+        } else {
+            ounce::closeHandle(&control);
+        }
+    } else if (request.old_control != INVALID_HANDLE) {
+        // The old process still runs: list its service again.
+        if (R_FAILED(adoptPlugin({request.name, request.old_process}, request.old_control))) {
+            svcCloseHandle(request.old_control);
+        }
+    }
+
+    u32 state = HenPluginOutcome_None;
+    if (outcome.new_process) {
+        addPluginProcess(request.name, outcome.new_process);
+        state = outcome.ready ? HenPluginOutcome_Running : HenPluginOutcome_NotReady;
+        if (outcome.new_control != INVALID_HANDLE) {
+            state = HenPluginOutcome_Published;
+            if (R_FAILED(adoptPlugin({request.name, outcome.new_process}, outcome.new_control))) {
+                svcCloseHandle(outcome.new_control);
+                state = HenPluginOutcome_TooManyServices;
+            }
+        }
+    } else if (outcome.stopped) {
+        state = HenPluginOutcome_Stopped;
+    }
+    action_status_.phase = HenPluginActionPhase_Finished;
+    action_status_.stage = launcher_.stage();
+    action_status_.result = outcome.result;
+    action_status_.outcome = state;
+    action_status_.process_id = outcome.new_process;
 }

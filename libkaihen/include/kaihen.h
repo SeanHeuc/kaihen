@@ -304,6 +304,30 @@ NX_INLINE Result henOpenPlugin(Service* s, const HenPluginName* name, Service* o
     return rc;
 }
 
+/// Starts, stops or restarts a plugin. Follow it with
+/// henGetPluginActionStatus.
+NX_INLINE Result henRunPluginAction(Service* s, const HenPluginName* name,
+                                    HenPluginAction action) {
+    HenPluginActionRequest in = {*name, (u32)action, 0};
+    return serviceDispatchIn(s, HenHomebrewCommand_RunPluginAction, in);
+}
+
+/// Gets the state of the last plugin action.
+NX_INLINE Result henGetPluginActionStatus(Service* s, HenPluginActionStatus* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetPluginActionStatus, *out);
+}
+
+/// Gets the name of a running plugin. NotFound ends the list.
+NX_INLINE Result henGetRunningPluginName(Service* s, u32 index, HenPluginName* out_name) {
+    return serviceDispatchInOut(s, HenHomebrewCommand_GetRunningPluginName, index, *out_name);
+}
+
+/// Gets whether the named plugin runs, and its process ID.
+NX_INLINE Result henGetPluginProcess(Service* s, const HenPluginName* name,
+                                     HenPluginProcess* out) {
+    return serviceDispatchInOut(s, HenHomebrewCommand_GetPluginProcess, *name, *out);
+}
+
 //-----------------------------------------------------------------------------
 // The running application's memory, through RO's ro:dmnt service, as
 // Atmosphère's dmnt:cht gives a cheat program. RO answers only for an

@@ -76,6 +76,12 @@ version 14:
 | 25 `GetApplicationLaunchStatus` | the application creation hook and the last resume |
 | 26 `GetCurrentGameProcessHandle` | a copy of the current application's retained process handle, when RO has supplied one |
 | 27 `GetFilesystemProcess` | a copy of FS's process handle, for `kaihen/patch.h` |
+| 100 `RunPluginAction` | nothing; HEN starts, stops or restarts a plugin |
+| 101 `GetPluginActionStatus` | the progress and result of the last plugin action |
+| 102 `GetRunningPluginName` | the running plugins, with or without IPC |
+| 103 `GetPluginProcess` | whether a plugin runs, and its process ID |
+
+A HEN without commands 100 to 103 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would

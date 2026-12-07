@@ -132,8 +132,11 @@ bool GameArm::processExists(u64 process_id) {
     if (monitor_ == INVALID_HANDLE) {
         return true;
     }
-    // The same session that openPackage installs for game arming.
-    serviceCreate(pmdmntGetServiceSession(), monitor_);
+    // The same session that openPackage installs for game arming. It is left
+    // alone once installed: PluginLauncher's thread uses it too.
+    if (!serviceIsActive(pmdmntGetServiceSession())) {
+        serviceCreate(pmdmntGetServiceSession(), monitor_);
+    }
     u64 program_id = 0;
     return pmdmntGetProgramId(&program_id, process_id) != ProcessNotFound;
 }
@@ -186,6 +189,16 @@ Result GameArm::setLayeredFsBindingTable(u64 address) {
 
 bool GameArm::canInstallLayeredFs() const {
     return started_ && memory_ && state_ == State::WaitForInput;
+}
+
+bool GameArm::gateIsFree() const {
+    return started_ && memory_ &&
+        (state_ == State::WaitForInput || state_ == State::WaitExit);
+}
+
+bool GameArm::holdsLoader() const {
+    return state_ == State::ParkGate || state_ == State::WaitRequest ||
+        state_ == State::RecoveringGate;
 }
 
 Handle GameArm::filesystemProcessHandle() const {
@@ -322,8 +335,9 @@ void GameArm::step() {
 Result GameArm::openPackage() {
     if (!memory_) {
         trace_.write(GameTracePoint_WorkerEntered);
-        Service* monitor = pmdmntGetServiceSession();
-        serviceCreate(monitor, monitor_);
+        if (!serviceIsActive(pmdmntGetServiceSession())) {
+            serviceCreate(pmdmntGetServiceSession(), monitor_);
+        }
         trace_.write(GameTracePoint_MonitorReady);
 
         memory_.emplace(memory_config_, reader_session_, filesystem_process_);

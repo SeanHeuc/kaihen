@@ -6,6 +6,7 @@
 #include "game_arm.hpp"
 #include "sm_proxy.hpp"
 #include "layeredfs_controller.hpp"
+#include "plugin_launcher.hpp"
 #include "config.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 
@@ -89,6 +90,20 @@ class HenServer {
         Handle control_session = INVALID_HANDLE;
     };
 
+    /// A plugin's process, whether or not the plugin has a service. The ID
+    /// is zero when findStartupPlugins could not tell which process it is.
+    struct PluginProcess {
+        HenPluginName name = {};
+        u64 process_id = 0;
+        /// It was asked to exit. Its service is no longer listed: a request
+        /// to a plugin that is closing could block HEN. The control session
+        /// is kept here until the process is gone.
+        bool closing = false;
+        Handle closing_control = INVALID_HANDLE;
+    };
+    /// As many as the bootstrap records in plugin-status.txt.
+    static constexpr u32 MaxPluginProcesses = 2 * HEN_MAX_PLUGINS;
+
     // The loop
     void collectWaits(WaitList& waits) const;
     void stepBetweenRequests();
@@ -118,6 +133,17 @@ class HenServer {
     void removePlugin(u32 index);
     void removeExitedPlugins();
 
+    // Plugin actions
+    void findStartupPlugins();
+    void addPluginProcess(const HenPluginName& name, u64 process_id);
+    void removePluginProcess(const HenPluginName& name);
+    PluginProcess* findPluginProcess(const HenPluginName& name);
+    Result requestPluginAction(const HenPluginActionRequest& request);
+    void stepPluginAction();
+    void beginPluginAction();
+    void finishPluginAction(const PluginLauncher::Outcome& outcome);
+    HenPluginActionStatus pluginActionStatus() const;
+
     Handle port_ = INVALID_HANDLE;
     Handle fs_root_ = INVALID_HANDLE;
     /// FS's SM session. Only the SM proxy uses it: programs get proxy
@@ -136,4 +162,12 @@ class HenServer {
     /// Borrows game_ and sm_proxy_, so it is declared after them. The adopt
     /// commands also lend it fs_root_ and sm_session_.
     LayeredFsController layeredfs_;
+    /// Borrows game_ and sm_proxy_ as well.
+    PluginLauncher launcher_;
+    PluginProcess processes_[MaxPluginProcesses] = {};
+    u32 process_count_ = 0;
+    bool startup_plugins_found_ = false;
+    HenPluginActionRequest action_ = {};
+    HenPluginActionStatus action_status_ = {};
+    u64 action_deadline_ = 0;
 };

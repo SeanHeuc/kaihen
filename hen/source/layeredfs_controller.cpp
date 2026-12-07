@@ -130,6 +130,11 @@ bool LayeredFsController::step() {
     return true;
 }
 
+bool LayeredFsController::canPause() const {
+    return status_.phase != HenLayeredFsPhase_Unsafe && !installing() &&
+        !application_hook_.holdingLaunch();
+}
+
 HenLayeredFsStatus LayeredFsController::status() const {
     return status_;
 }

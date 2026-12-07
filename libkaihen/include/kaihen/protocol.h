@@ -17,6 +17,10 @@
 
 /// Private request on the plugin's control session to create a client session.
 #define HEN_PLUGIN_CONTROL_CREATE_SESSION 0
+/// Private request on the plugin's control session to exit. A plugin that
+/// answers it with success cleans up and exits in its own time. One that
+/// answers with an error has nothing to clean up, and HEN ends it.
+#define HEN_PLUGIN_CONTROL_REQUEST_EXIT 1
 
 /// What RO and HEN answer for a command ID they do not have, as Horizon's
 /// CMIF services do: sf (module 10), UnknownCommandId (221). A client can
@@ -28,6 +32,20 @@
 /// expected bytes: HomebrewUser (module 348), description 1. RO then wrote
 /// none of the request's ranges.
 #define KAIHEN_RESULT_CODE_MISMATCH 0x35c
+
+/// Results of a plugin action: HomebrewUser (module 348), descriptions 2 to 6.
+/// The file is not a complete NSO. The running plugin was not stopped.
+#define KAIHEN_RESULT_BAD_PLUGIN_FILE 0x55c
+/// The new process exited, or never asked for its services.
+#define KAIHEN_RESULT_PLUGIN_EXITED 0x75c
+/// Another action is running, or a game launch was under way for too long.
+#define KAIHEN_RESULT_PLUGIN_BUSY 0x95c
+/// HEN cannot tell which process is this plugin's, until a console restart.
+#define KAIHEN_RESULT_PLUGIN_UNKNOWN 0xb5c
+/// The plugin was asked to close and still runs after 5 seconds. It goes on
+/// closing (HenPluginState_Closing). Repeat the action to wait 5 seconds
+/// more, or force it.
+#define KAIHEN_RESULT_PLUGIN_STILL_RUNNING 0xd5c
 
 typedef struct {
     char name[HEN_PLUGIN_NAME_SIZE];
@@ -209,7 +227,90 @@ typedef enum {
     /// Returns a COPY of FS's process handle, for kaihen/patch.h. Returns
     /// NotInitialized until the bootstrap has given HEN the handle.
     HenHomebrewCommand_GetFilesystemProcess = 27,
+    /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
+    /// The reply only says that HEN accepted it: GetPluginActionStatus
+    /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+    HenHomebrewCommand_RunPluginAction = 100,
+    /// Returns HenPluginActionStatus of the last action.
+    HenHomebrewCommand_GetPluginActionStatus = 101,
+    /// Takes a u32 index and returns the HenPluginName of a running plugin,
+    /// with or without a service. NotFound ends the list.
+    HenHomebrewCommand_GetRunningPluginName = 102,
+    /// Takes HenPluginName and returns HenPluginProcess.
+    HenHomebrewCommand_GetPluginProcess = 103,
 } HenHomebrewCommand;
+
+typedef enum {
+    /// Starts /kaihen/plugins/<name>.nso. Fails when the plugin runs.
+    HenPluginAction_Start = 1,
+    /// Asks the plugin to close, and waits up to 5 seconds for it. It stays
+    /// stopped until it is started, or the console restarts.
+    HenPluginAction_Stop = 2,
+    /// Stops the plugin when it runs, and starts it from its current file.
+    HenPluginAction_Restart = 3,
+    /// As Stop and Restart, but ends the plugin at once, without asking it.
+    HenPluginAction_ForceStop = 4,
+    HenPluginAction_ForceRestart = 5,
+} HenPluginAction;
+
+typedef struct {
+    HenPluginName name; ///< The plugin's SD filename without .nso.
+    u32 action;         ///< HenPluginAction
+    u32 reserved;
+} HenPluginActionRequest;
+
+typedef enum {
+    HenPluginActionPhase_None,     ///< No action since HEN started.
+    HenPluginActionPhase_Waiting,  ///< Waiting for a game launch to finish.
+    HenPluginActionPhase_Running,
+    HenPluginActionPhase_Finished, ///< result and outcome are final.
+} HenPluginActionPhase;
+
+/// The step an action reached.
+typedef enum {
+    HenPluginStage_None,
+    HenPluginStage_OpenProcessManager,
+    HenPluginStage_Package, ///< Checking the file and writing its package.
+    HenPluginStage_Stop,
+    HenPluginStage_Launch,
+    HenPluginStage_Restore, ///< Giving Loader its session back.
+    HenPluginStage_Start,
+    HenPluginStage_Handoff, ///< Waiting for the plugin to take its services.
+    HenPluginStage_Ready,   ///< Waiting for the plugin's ready event.
+    HenPluginStage_Done,
+} HenPluginStage;
+
+typedef enum {
+    HenPluginOutcome_None,
+    HenPluginOutcome_Stopped,
+    HenPluginOutcome_Running,         ///< Ready; it has no service.
+    HenPluginOutcome_Published,       ///< Ready, and HEN lists its service.
+    HenPluginOutcome_NotReady,        ///< Runs, but was not ready in 5 seconds.
+    HenPluginOutcome_TooManyServices, ///< Ready, but HEN's service list is full.
+} HenPluginOutcome;
+
+typedef struct {
+    u32 phase;      ///< HenPluginActionPhase
+    u32 stage;      ///< HenPluginStage
+    Result result;
+    u32 outcome;    ///< HenPluginOutcome
+    u64 process_id; ///< The plugin's new process, or zero.
+} HenPluginActionStatus;
+
+typedef enum {
+    HenPluginState_Stopped,
+    HenPluginState_Running,
+    /// Started at boot, but HEN cannot tell which process it is.
+    HenPluginState_Unknown,
+    /// Was asked to close, and has not exited yet. HEN does not open it.
+    HenPluginState_Closing,
+} HenPluginState;
+
+typedef struct {
+    u64 process_id; ///< Zero when Stopped or Unknown.
+    u32 state;      ///< HenPluginState
+    u32 reserved;
+} HenPluginProcess;
 
 typedef struct {
     Result hook_result;       ///< Result of the most recent hook registration.

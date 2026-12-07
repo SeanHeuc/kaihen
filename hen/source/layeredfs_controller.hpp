@@ -44,6 +44,10 @@ class LayeredFsController {
     /// was left unsafe.
     [[nodiscard]] bool step();
 
+    /// True when the main loop may leave out step() for a while: nothing is
+    /// being installed, no launch is held, and FS is safe.
+    bool canPause() const;
+
     /// The reply of GetLayeredFsStatus.
     HenLayeredFsStatus status() const;
     /// The reply of GetApplicationLaunchStatus.

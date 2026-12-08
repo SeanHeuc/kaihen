@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 // The installation half of LayeredFsInstallation: preparing, staging,
 // mapping and activating the FS resident. layeredfs_views.cpp manages the
 // views that the resident serves.
@@ -6,6 +21,7 @@
 
 #include "../../common/result.hpp"
 #include <kaihen/patch.h>
+#include <kaihen/protocol.h>
 #include "layeredfs_heap_channel.hpp"
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
@@ -125,15 +141,22 @@ Result LayeredFsInstallation::captureSdFilesystem(
 
 Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
                                      Handle fs_root, Handle ncm_session,
-                                     u64 domain_table) {
+                                     u64 domain_table,
+                                     const HenLayeredFsCarry& carry) {
     if (prepared_ || !ro || fs_process == INVALID_HANDLE ||
         fs_root == INVALID_HANDLE || ncm_session == INVALID_HANDLE ||
         !domain_table)
         return InvalidState;
     plan_ = {};
+    carry_ = carry;
+    const bool reuse = carry.state == HenLayeredFsCarryState_Reusable &&
+        carry.region_size >= HeapExpansion;
+    reuses_region_ = reuse;
+    region_size_ = reuse ? carry.region_size : HeapExpansion;
     prepare_step_ = LayeredFsPrepareStep::QualifyImage;
     const Result image_result = LayeredFs::qualifyFsImage(
-        ro, fs_process, &plan_.image, &image_step_);
+        ro, fs_process, reuse ? 0 : HeapExpansion,
+        &plan_.image, &image_step_);
     if (R_FAILED(image_result)) return image_result;
     prepare_step_ = LayeredFsPrepareStep::ReadResidentImages;
     if (!tail_image_.load(layeredfs_tail_image_start,
@@ -165,7 +188,14 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
         trigger_.reset();
         return InvalidState;
     }
-    const u64 source = plan_.image.heap_base + plan_.image.heap_size;
+    // An earlier HEN's region is the last one of FS's heap.
+    const u64 heap_end = plan_.image.heap_base + plan_.image.heap_size;
+    if (reuse && (plan_.image.heap_size < region_size_ ||
+                  carry.region_base != heap_end - region_size_)) {
+        trigger_.reset();
+        return InvalidState;
+    }
+    const u64 source = reuse ? carry.region_base : heap_end;
     if (source > UINT64_MAX - HeapExpansion) {
         trigger_.reset();
         return InvalidState;
@@ -182,7 +212,7 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
 
     plan_.heap_source = source;
     next_version_address_ = source + VersionStartOffset;
-    plan_.expected_heap_size = plan_.image.heap_size + HeapExpansion;
+    plan_.expected_heap_size = future_heap_end - plan_.image.heap_base;
     plan_.probe_control = source + BuiltinCodeSize +
                           LAYEREDFS_RESIDENT_PAGE_SIZE;
     plan_.codefs_binding_table = source + CodeFsBindingsOffset;
@@ -225,6 +255,7 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
     ro_ = ro;
     fs_process_ = fs_process;
     domain_table_ = domain_table;
+    adoptPinnedSdFilesystem();
     return 0;
 }
 
@@ -445,6 +476,10 @@ Result LayeredFsInstallation::stageMapped(Handle storage,
         result = writer.write(plan_.heap_source + offset,
                               image + offset, sizeof(observed));
     }
+    // The mapped self-test reads this from the control page.
+    const u64 pinned = sd_pinned_ ? 1 : 0;
+    if (R_SUCCEEDED(result))
+        result = writer.write(plan_.probe_control, &pinned, sizeof(pinned));
     static const u8 zero[0x1000] = {};
     for (u64 offset = StorageBindingsOffset;
          R_SUCCEEDED(result) &&
@@ -557,7 +592,7 @@ Result LayeredFsInstallation::verifyMapped(Handle storage,
     R_TRY(ouncehenQueryFsMemory(ro_, fs_process_, plan_.probe_control,
                                 &control));
     if (marker != DoneMarker || destination.perm != Perm_Rx ||
-        source.perm != Perm_None || control.perm != Perm_None)
+        source.perm != Perm_None || control.perm != Perm_Rw)
         return InvalidState;
     mapped_verified_ = true;
     return 0;
@@ -633,6 +668,182 @@ Result LayeredFsInstallation::restoreNativeEntries() {
         R_TRY(LayeredFs::removeEntryHooks(ro_, &tail_hooks_));
     forwarding_active_ = false;
     tail_installed_ = false;
+    return 0;
+}
+
+/// Reuses the SD filesystem object that an earlier HEN pinned, so that a
+/// reload does not pin another one for the rest of the boot.
+void LayeredFsInstallation::adoptPinnedSdFilesystem() {
+    const u64 interface = carry_.sd_interface;
+    if (carry_.state != HenLayeredFsCarryState_Reusable || interface < 8 ||
+        (interface & 7)) return;
+    u64 vtables[2] = {};
+    const LayeredFs::FsProfile& profile = plan_.image.plan->profile;
+    if (R_SUCCEEDED(ouncehenReadFsHeap(ro_, fs_process_, interface - 8,
+                                       vtables, sizeof(vtables))) &&
+        vtables[0] == plan_.image.text_base + profile.sd_vtable &&
+        vtables[1] == plan_.image.text_base + profile.sd_interface_vtable) {
+        plan_.sd_interface = interface;
+        sd_pinned_ = true;
+    }
+}
+
+Result LayeredFsInstallation::clearReusedRegion(Handle storage,
+                                                s64 pointer_offset,
+                                                s64 data_offset) {
+    if (!prepared_ || tail_attempted_) return InvalidState;
+    if (!reuses_region_) return 0;
+    static const u8 zero[0x1000] = {};
+    LayeredFsHeapChannel writer(storage, pointer_offset, data_offset);
+    R_TRY(writer.begin());
+    const Result result = writer.write(plan_.heap_source + DataOffset,
+                                       zero, sizeof(zero));
+    const Result restore = writer.restore();
+    if (R_FAILED(restore)) memory_channel_safe_ = false;
+    return R_FAILED(result) ? result : restore;
+}
+
+/// Whether no code mount, directory or virtual file is bound in FS. Their
+/// release hooks must still be in place when the last one closes.
+Result LayeredFsInstallation::codeFsIdle(Handle storage, s64 pointer_offset,
+                                         s64 data_offset, bool* idle) {
+    using Table = LayeredFs::CodeFsBindingTable;
+    *idle = false;
+    LayeredFsHeapChannel reader(storage, pointer_offset, data_offset);
+    R_TRY(reader.begin());
+    u32 busy = 0;
+    const auto add = [&](u64 offset) -> Result {
+        u32 state = 0;
+        const Result rc = reader.read(plan_.codefs_binding_table + offset,
+                                      &state, sizeof(state));
+        busy |= state;
+        return rc;
+    };
+    Result result = 0;
+    for (size_t i = 0; i < LayeredFs::CodeFsBindingCapacity &&
+                       R_SUCCEEDED(result); i++)
+        result = add(offsetof(Table, slots) +
+                     i * sizeof(LayeredFs::CodeFsBinding) +
+                     offsetof(LayeredFs::CodeFsBinding, state));
+    for (size_t i = 0; i < LayeredFs::CodeFsDirectoryCapacity &&
+                       R_SUCCEEDED(result); i++)
+        result = add(offsetof(Table, directories) +
+                     i * sizeof(LayeredFs::CodeFsDirectoryBinding) +
+                     offsetof(LayeredFs::CodeFsDirectoryBinding, state));
+    for (size_t i = 0; i < LayeredFs::CodeFsFileCapacity &&
+                       R_SUCCEEDED(result); i++)
+        result = add(offsetof(Table, files) +
+                     i * sizeof(LayeredFs::CodeFsFileBinding) +
+                     offsetof(LayeredFs::CodeFsFileBinding, state));
+    const Result restore = reader.restore();
+    if (R_FAILED(restore)) {
+        memory_channel_safe_ = false;
+        return restore;
+    }
+    *idle = R_SUCCEEDED(result) && !busy;
+    return result;
+}
+
+/// Waits until no FS worker can return into the resident. The counters must
+/// stay at zero for a while: a worker runs a few instructions before it
+/// counts itself and after it stops. active_entries has every entry;
+/// in_flight only the RomFS ones, for a shorter time.
+Result LayeredFsInstallation::waitForWorkers(Handle storage,
+                                             s64 pointer_offset,
+                                             s64 data_offset) {
+    constexpr u64 PollNs = 50000000;
+    constexpr unsigned MaximumPolls = 200;
+    constexpr unsigned QuietPolls = 20;
+    const u64 in_flight_address = plan_.heap_source + DataOffset +
+        VersionRootOffset + offsetof(LayeredFs::ResidentRoot, in_flight);
+    unsigned quiet = 0;
+    for (unsigned poll = 0; poll < MaximumPolls; poll++) {
+        svcSleepThread(PollNs);
+        u64 romfs = 0;
+        u64 codefs = 0;
+        LayeredFsHeapChannel reader(storage, pointer_offset, data_offset);
+        R_TRY(reader.begin());
+        Result result = reader.read(in_flight_address, &romfs, sizeof(romfs));
+        if (R_SUCCEEDED(result))
+            result = reader.read(
+                plan_.codefs_binding_table +
+                    offsetof(LayeredFs::CodeFsBindingTable, active_entries),
+                &codefs, sizeof(codefs));
+        const Result restore = reader.restore();
+        if (R_FAILED(restore)) {
+            memory_channel_safe_ = false;
+            return restore;
+        }
+        R_TRY(result);
+        quiet = romfs || codefs ? 0 : quiet + 1;
+        if (quiet == QuietPolls) return 0;
+    }
+    return KERNELRESULT(TimedOut);
+}
+
+/// Puts FS's text back as it was before installTail().
+Result LayeredFsInstallation::removeStagedCode() {
+    const auto remove = [this](OuncehenCodePatch* patches,
+                               unsigned* count) -> Result {
+        while (*count) {
+            OuncehenCodePatch& patch = patches[*count - 1];
+            if (patch.active) R_TRY(ouncehenRemoveFsCodePatch(ro_, &patch));
+            (*count)--;
+        }
+        return 0;
+    };
+    R_TRY(remove(codefs_hooks_.patches, &codefs_hooks_.count));
+    R_TRY(remove(open_hooks_.patches, &open_hooks_.count));
+    R_TRY(remove(mapped_hooks_.patches, &mapped_hooks_.count));
+    R_TRY(LayeredFs::removeStagingHooks(ro_, &tail_hooks_));
+    R_TRY(LayeredFs::removeStagedTail(ro_, &staged_tail_));
+    return ouncehenSetFsTextTailPermission(
+        ro_, fs_process_,
+        plan_.image.text_base + plan_.image.plan->text_size - 0x1000, Perm_X);
+}
+
+Result LayeredFsInstallation::uninstall(Handle storage, s64 pointer_offset,
+                                        s64 data_offset,
+                                        HenLayeredFsCarry* carry,
+                                        bool* changed) {
+    *changed = false;
+    *carry = carry_;
+    // Preparing changes nothing in FS.
+    if (!tail_attempted_) return 0;
+    if (!memory_channel_safe_) return InvalidState;
+    *carry = {};
+    carry->state = HenLayeredFsCarryState_Unusable;
+    // An installation that stopped halfway has no counters that could prove
+    // its code idle. It stays as it is.
+    if (!forwarding_active_) return 0;
+
+    bool idle = false;
+    R_TRY(codeFsIdle(storage, pointer_offset, data_offset, &idle));
+    if (!idle) return KAIHEN_RESULT_PLUGIN_BUSY;
+
+    *changed = true;
+    R_TRY(restoreNativeEntries());
+    R_TRY(waitForWorkers(storage, pointer_offset, data_offset));
+    R_TRY(removeStagedCode());
+    R_TRY(ouncehenUnmapFsCode(ro_, fs_process_, plan_.heap_source,
+                              plan_.executable_destination, BuiltinCodeSize));
+    mapped_ = false;
+
+    // The next HEN may lay the region out differently: all of it must be
+    // ordinary heap again.
+    MemoryInfo region = {};
+    R_TRY(ouncehenQueryFsMemory(ro_, fs_process_, plan_.heap_source, &region));
+    if (region.type != MemType_Heap || region.perm != Perm_Rw || region.attr ||
+        region.addr > plan_.heap_source ||
+        region.addr + region.size < plan_.heap_source + region_size_)
+        return InvalidState;
+    carry->state = HenLayeredFsCarryState_Reusable;
+    carry->region_base = plan_.heap_source;
+    carry->region_size = region_size_;
+    carry->sd_interface = plan_.sd_interface;
+    // Views that could not be retired first: nothing reads them any more.
+    for (const LayeredFsSnapshot* view = versions_; view; view = view->next)
+        deleteCacheFile(view->cache_path);
     return 0;
 }
 

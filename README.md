@@ -1,6 +1,6 @@
-# kaiHEN改変
+# kaiHEN (改変)
 
-kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
+kaiHEN (改変) is a homebrew environment and minimal "custom firmware" for Switch 2.
 
 This is the [SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) fork used by
 [Civ-Autoloader](https://github.com/SeanHeuc/civ-autoloader). It is based on
@@ -25,10 +25,12 @@ The whole-ROMFS work (nx2-layered, `romfs.whole`, `romfs.layer.bin`,
 
 ## Warning
 
-It's still a work in progress, and might have bugs.
+kaiHEN is still a work in progress, and might have bugs.
 
-We allow full access to the system, including the system NAND. A malicious
-homebrew might write to your Switch 2 and brick it forever, so be warned.
+kaiHEN allows full access to the system, including the system NAND. A malicious
+homebrew might write to the NAND and brick your console forever, so be warned.
+
+There are also various fake kaiHEN downloads going around, so please be careful!
 
 ## Components
 
@@ -130,7 +132,8 @@ Exemptions:
 Contributions to kaiHEN are accepted under these terms: GPL-2.0-only with
 this exemption, or the permissive license of the part they change.
 
-Thanks to
-
-- All kaiHEN改変 private beta testers.
+A special thanks goes to these people (in not particular order)
+- Malev, for implementing Hot Reload, making all our lives easier
+- kurumuz, for creating and mantaining this project originally
+- All kaiHEN private beta testers.
 - r/switch2hacks discord for a place to do and share research.

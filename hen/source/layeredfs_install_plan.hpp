@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 
 #include <optional>
@@ -13,6 +28,7 @@
 #include "../../layeredfs/romfs_image.hpp"
 #include "layeredfs_trigger.hpp"
 #include "layeredfs_service_catalog.hpp"
+#include "../../common/hen_reload.h"
 
 struct LayeredFsInstallPlan {
     LayeredFs::QualifiedFsImage image;
@@ -60,7 +76,13 @@ class LayeredFsInstallation {
 
     // Installing the FS resident (layeredfs_install_plan.cpp)
     Result prepare(Service* ro, Handle fs_process, Handle fs_root,
-                   Handle ncm_session, u64 domain_table);
+                   Handle ncm_session, u64 domain_table,
+                   const HenLayeredFsCarry& carry);
+    /// Clears the data page of a region that an earlier HEN used, so that the
+    /// tail does not take its old marker for this installation's. Called
+    /// between prepare() and installTail().
+    Result clearReusedRegion(Handle storage, s64 pointer_offset,
+                             s64 data_offset);
     /// Installs the temporary heap bootstrap. A failed entry restoration
     /// leaves staging reserved; callers must not retry or proceed to a game.
     Result installTail();
@@ -77,6 +99,17 @@ class LayeredFsInstallation {
     /// Restores all entry branches. Staged code and aliases remain in FS
     /// until its process exits because an in-flight worker may use them.
     Result restoreNativeEntries();
+    /// Takes everything back out of FS for a HEN reload: the entry branches,
+    /// the staged code and the executable mapping. Only FS's larger heap
+    /// remains, and *carry describes it for the next HEN. The caller holds
+    /// Loader's requests, so that no code mount begins meanwhile.
+    ///
+    /// Returns InvalidState or a busy result with *changed false when
+    /// nothing was touched. Once *changed is true, a failure leaves FS
+    /// running safely with the rest of the resident still mapped, and the
+    /// carry Unusable: mods need a restart of the console.
+    Result uninstall(Handle storage, s64 pointer_offset, s64 data_offset,
+                     HenLayeredFsCarry* carry, bool* changed);
     Result pulse();
     const LayeredFsInstallPlan* plan() const;
     bool tailInstalled() const;
@@ -128,6 +161,12 @@ class LayeredFsInstallation {
                                Service* ro, Handle fs_process);
     void closeSdFilesystem();
     bool fillResidentSlots(u8* image, u64 root_address) const;
+    void adoptPinnedSdFilesystem();
+    Result codeFsIdle(Handle storage, s64 pointer_offset, s64 data_offset,
+                      bool* idle);
+    Result waitForWorkers(Handle storage, s64 pointer_offset,
+                          s64 data_offset);
+    Result removeStagedCode();
 
     void deleteCacheFile(const char* sd_path);
     Result requestResidentOperation(Handle storage, s64 pointer_offset,
@@ -148,6 +187,13 @@ class LayeredFsInstallation {
     Service* ro_ = nullptr;
     Handle fs_process_ = INVALID_HANDLE;
     u64 domain_table_ = 0;
+    /// The heap region that an earlier HEN left in FS, if any.
+    HenLayeredFsCarry carry_ = {};
+    /// This installation uses that region, whose size can be larger than
+    /// HeapExpansion. It adds its own when the old one is too small.
+    bool reuses_region_ = false;
+    u64 region_size_ = 0;
+    bool sd_pinned_ = false;
     u64 next_version_address_ = 0;
     u64 current_context_address_ = 0;
     LayeredFsSnapshot* versions_ = nullptr;

@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 #include <optional>
 #include <switch.h>
@@ -41,10 +56,16 @@ class GameArm {
     Handle filesystemProcessHandle() const;
     u64 filesystemDomainTable() const;
     const ounce::RetainedMemoryConfig& memoryChannel() const;
+    /// Gives a new HEN copies of everything the bootstrap gave this one, and
+    /// starts its game arming.
+    Result handOver(Service* hen) const;
     /// True when the Loader gate is free for PluginLauncher: game arming has
     /// not parked it, and is not recovering it or following a launch. That
     /// includes the time that hbmenu or a game runs.
     bool gateIsFree() const;
+    /// Closes the package that the running program was started from, before
+    /// a HEN reload. False while Loader still has it open.
+    bool releasePackage();
     /// True while game arming holds Loader's requests. A launch that waits
     /// for Loader then keeps PM from answering, so the main loop, which has
     /// to let Loader go on, must not ask PM anything.
@@ -53,6 +74,8 @@ class GameArm {
     const ounce::LoaderGateConfig& gateConfig() const { return gate_config_; }
     const ounce::DomainMountConfig& mountConfig() const { return mount_config_; }
     Handle readerSession() const { return reader_session_; }
+    /// Takes a session with a new RO, before game arming has used the old.
+    Result replaceReaderSession(Handle session);
     bool started() const { return started_; }
     void step();
     HenGameStatus status() const;
@@ -94,6 +117,8 @@ class GameArm {
 
     Result openPackage();
     Result waitForInput();
+    bool applicationRunning() const;
+    bool overrideButtonHeld() const;
     Result parkGate();
     Result receiveGameMount();
     Result waitForProcess();
@@ -137,6 +162,7 @@ class GameArm {
     GameTrace trace_ = {};
     State state_ = State::Inactive;
     bool first_closed_ = false;
+    u64 second_mount_deadline_ = 0;
     bool input_ready_ = false;
     u64 override_button_ = HidNpadButton_R;
     u64 active_title_ = 0;

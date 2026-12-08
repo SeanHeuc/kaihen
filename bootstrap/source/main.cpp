@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "compiler_tls.hpp"
 #include "../../common/domain_mount.hpp"
 #include "../../common/loader_gate.hpp"
@@ -10,13 +25,14 @@
 #include "startup.hpp"
 #include "../../common/policy_package.hpp"
 #include "../../common/sd_writer.hpp"
+#include "../../hen/source/plugin_image.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapGate = ounce::LoaderGate<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapMount = ounce::DomainMount<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapPackage = ounce::NativePackage<ounce::MemoryWriter::RetainedStorage>;
 
-constexpr u64 PluginReadyTimeoutNs = 5000000000ull;
+constexpr u64 kPluginReadyTimeoutNs = 5000000000ull;
 
 /// What happened to one plugin at startup, for /kaihen/plugin-status.txt.
 enum PluginOutcome : u32 {
@@ -77,6 +93,7 @@ struct LaunchState {
 static Result _launchOpenProcessReader(LaunchState* args) {
     TipcService sm = {};
     tipcCreate(&sm, args->input.sm_session);
+
     const SmServiceName name = smEncodeName("ro:dmnt");
     return tipcDispatchIn(&sm, 1, name,
         .out_handle_attrs = {SfOutHandleAttr_HipcMove},
@@ -89,9 +106,11 @@ static void _launchExchangeMount(LaunchState* args, BootstrapGate& gate,
     for (u32 step = 0; step < 30000 && !args->exchanged; step++) {
         bool ready = false;
         args->result = gate.pending(ready);
+
         if (R_FAILED(args->result)) {
             break;
         }
+
         if (!ready) {
             // Poll completion without calling into the worker's thread
             // runtime while this loop serves Loader's pending mount.
@@ -102,40 +121,49 @@ static void _launchExchangeMount(LaunchState* args, BootstrapGate& gate,
             svcSleepThread(1000000);
             continue;
         }
+
         ounce::DomainEntry before[ounce::MaxDomainEntries], after[ounce::MaxDomainEntries], added;
         u32 before_count = 0, after_count = 0;
         args->mark(BootstrapOperation_Mount);
         args->result = mount.snapshot(before, before_count);
+
         if (R_FAILED(args->result)) {
             break;
         }
+
         alignas(16) u8 request[ounce::LoaderRequestSize];
         args->result = gate.step(request);
         if (R_FAILED(args->result)) {
             break;
         }
+
         args->result = mount.snapshot(after, after_count);
         if (R_FAILED(args->result)) {
             break;
         }
+
         bool target = false;
         args->result = mount.inspectRequest(request, target);
         if (R_FAILED(args->result)) {
             break;
         }
+
         if (target) {
             args->mounts++;
             args->result = mount.added(
                 before, before_count, after, after_count, added);
+
             if (R_FAILED(args->result)) {
                 break;
             }
+
             if (args->mounts == 2) {
                 args->mark(BootstrapOperation_Exchange);
                 args->result = mount.exchange(added);
                 if (R_SUCCEEDED(args->result)) {
                     args->exchanged = true;
                 }
+                
                 break;
             }
         }
@@ -151,11 +179,13 @@ static void _launchRequest(LaunchState* args, BootstrapGate& gate,
     }
 
     args->mark(BootstrapOperation_Launch);
+
     u64 thread = 0;
     tls.suspend();
     args->result = args->input.pthread_create(&thread, 0, ounce::launchFromSdkThread, &args->pm);
     tls.resume();
     args->thread = thread;
+
     if (R_FAILED(args->result)) {
         return;
     }
@@ -232,11 +262,13 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     if (R_FAILED(rc)) {
         return rc;
     }
+
     args->mark(BootstrapOperation_GameHandles0);
     rc = henAdoptGameHandles0(hen, input.memory.storage, input.gate.workers);
     if (R_FAILED(rc)) {
         return rc;
     }
+
     const Handle handles[] = {
         input.gate.server_copy, input.gate.event_read,
         input.gate.event_write, input.monitor_session,
@@ -247,6 +279,7 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     if (R_FAILED(rc)) {
         return rc;
     }
+
     rc = henAdoptLoaderRoot(hen, input.loader_root_session);
     if (R_FAILED(rc)) {
         return rc;
@@ -259,6 +292,7 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
 static void _launchConnectRo(LaunchState* args, Handle hen_handle) {
     Service ro = {};
     serviceCreate(&ro, args->input.ro_session);
+
     const u64 pid_placeholder = 0;
     u64 hen_pid = 0;
     args->result = serviceDispatchInOut(
@@ -276,18 +310,22 @@ static void _launchPublishPlugin(LaunchState* args, Handle control_session) {
         args->current_outcome = PluginOutcome_Running;
         return;
     }
+
     if (args->plugin_count == HEN_MAX_PLUGINS) {
         args->current_outcome = PluginOutcome_TooManyServices;
         svcCloseHandle(control_session);
         return;
     }
+
     Service hen = {};
     serviceCreate(&hen, args->hen_session);
+    
     const HenPluginRecord record = {args->current_plugin, args->pm.pid};
     args->result = henAdoptPlugin(&hen, &record, control_session);
     svcCloseHandle(control_session);
     if (R_FAILED(args->result))
         return;
+    
     args->plugin_count++;
     args->current_outcome = PluginOutcome_Published;
 }
@@ -306,10 +344,12 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
     Handle sm_session = INVALID_HANDLE;
     Handle fs_root = INVALID_HANDLE;
     Service hen = {};
+
     serviceCreate(&hen, args->hen_session);
     args->result = henCreateServiceManagerSession(&hen, &sm_session);
     if (R_SUCCEEDED(args->result))
         args->result = henCloneFilesystemRoot(&hen, &fs_root);
+    
     if (R_SUCCEEDED(args->result)) {
         Service service = {};
         serviceCreate(&service, plugin_handle);
@@ -317,20 +357,24 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
                                           &release_write, &ready_read,
                                           &control_session);
     }
+
     // The plugin has its copies of both sessions now.
     if (sm_session != INVALID_HANDLE)
         svcCloseHandle(sm_session);
+    
     if (fs_root != INVALID_HANDLE)
         svcCloseHandle(fs_root);
+    
     svcCloseHandle(plugin_handle);
     if (R_FAILED(args->result))
         return;
 
     args->mark(BootstrapOperation_PluginReady);
     args->result = svcSignalEvent(release_write);
+
     Result ready_result = 0;
     if (R_SUCCEEDED(args->result))
-        ready_result = svcWaitSynchronizationSingle(ready_read, PluginReadyTimeoutNs);
+        ready_result = svcWaitSynchronizationSingle(ready_read, kPluginReadyTimeoutNs);
     svcCloseHandle(release_write);
     svcCloseHandle(ready_read);
 
@@ -342,13 +386,17 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
             svcCloseHandle(control_session);
         return;
     }
+
     if (R_FAILED(ready_result))
         args->result = ready_result;
+    
     if (R_FAILED(args->result)) {
         if (control_session != INVALID_HANDLE)
             svcCloseHandle(control_session);
+        
         return;
     }
+
     _launchPublishPlugin(args, control_session);
 }
 
@@ -672,7 +720,7 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
         entry.name[length - 4] = '\0';
         // LayeredFS belongs to HEN. An older plugin left on SD must not
         // install a second set of hooks over the built-in resident.
-        if (__builtin_strcmp(entry.name, "layeredfs") == 0)
+        if (ounce::samePluginName(entry.name, "layeredfs"))
             continue;
 
         _launchPlugin(args, tls, policy, entry.name);

@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 // ldr:ro contexts and the homebrew services session against mocked kernel
 // calls and providers. Replies are checked word by word.
 #include "../source/code_write.h"
@@ -35,7 +50,7 @@ static PermissionCall g_imagePermissions[8];
 static u32 g_imagePermissionCount, g_imageMapCount, g_imageUnmapCount;
 static u32 g_imagePermissionFailure = UINT32_MAX;
 static Handle g_controlHandle;
-Result roControlAdopt(Handle handle, u64* pid) {
+Result roControlAdopt(Handle handle, u64, u64* pid) {
     g_controlHandle = handle;
     *pid = 321;
     return 0;

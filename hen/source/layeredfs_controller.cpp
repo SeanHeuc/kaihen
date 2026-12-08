@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "layeredfs_controller.hpp"
 
 #include <cstdio>
@@ -30,6 +45,8 @@ constexpr u64 LaunchHoldLimitNs = 15000000000ull;
 constexpr char LayeredFsStatusPath[] = "/kaihen/layeredfs/status.txt";
 constexpr Result FsPathNotFound = MAKERESULT(2, 1); // FS: path not found
 constexpr u64 OverlayExitPollNs = 250000000ull;
+constexpr u32 ReloadRetireAttempts = 5;
+constexpr u64 ReloadRetryNs = 100000000ull;
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
 constexpr Result OverlayRetireBusy =
     MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
@@ -135,6 +152,42 @@ bool LayeredFsController::canPause() const {
         !application_hook_.holdingLaunch();
 }
 
+bool LayeredFsController::settled() const {
+    return status_.phase == HenLayeredFsPhase_Ready ||
+        status_.phase == HenLayeredFsPhase_Failed ||
+        status_.phase == HenLayeredFsPhase_Unsafe ||
+        status_.phase == HenLayeredFsPhase_Disabled ||
+        R_FAILED(status_.result);
+}
+
+void LayeredFsController::retireViews() {
+    if (!installation_ || !overlay_process_id_) return;
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    for (u32 attempt = 0; attempt < ReloadRetireAttempts; attempt++) {
+        if (attempt) svcSleepThread(ReloadRetryNs);
+        const Result result = installation_->retireLooseSnapshots(
+            memory.storage, memory.pointer_offset, memory.data_offset);
+        if (R_SUCCEEDED(result)) overlay_process_id_ = 0;
+        if (result != OverlayRetireBusy) return;
+    }
+}
+
+Result LayeredFsController::remove(HenLayeredFsCarry* carry, bool* changed) {
+    *changed = false;
+    *carry = carry_;
+    if (!installation_) return 0;
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    const Result result = installation_->uninstall(
+        memory.storage, memory.pointer_offset, memory.data_offset,
+        carry, changed);
+    if (*changed) {
+        status_.phase = HenLayeredFsPhase_Disabled;
+        status_.result = result;
+        status_.disabled_reason = HenLayeredFsDisabledReason_ReloadNeedsRestart;
+    }
+    return result;
+}
+
 HenLayeredFsStatus LayeredFsController::status() const {
     return status_;
 }
@@ -204,6 +257,8 @@ bool LayeredFsController::installing() const {
 
 void LayeredFsController::retireExitedOverlay() {
     if (!installation_ || !overlay_process_id_) return;
+    // A launch that waits for the parked Loader keeps PM from answering.
+    if (game_.holdsLoader()) return;
     if (status_.phase != HenLayeredFsPhase_Ready &&
         status_.phase != HenLayeredFsPhase_Disabled)
         return;
@@ -359,15 +414,20 @@ Result LayeredFsController::prepareInstallation() {
         .in_num_handles = 1,
         .in_handles = {patch_root});
     svcCloseHandle(patch_root);
-    R_TRY(patch_result);
+    // RO keeps the filesystem that a HEN before a reload gave it.
+    if (patch_result != MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized))
+        R_TRY(patch_result);
 
     Handle ncm_handle = INVALID_HANDLE;
     R_TRY(sm_proxy_.openService("ncm", &ncm_handle));
     const Result result = installation_->prepare(
         &ro_, game_.filesystemProcessHandle(), fs_root_,
-        ncm_handle, game_.filesystemDomainTable());
+        ncm_handle, game_.filesystemDomainTable(), carry_);
     svcCloseHandle(ncm_handle);
-    return result;
+    R_TRY(result);
+    const ounce::RetainedMemoryConfig& memory = game_.memoryChannel();
+    return installation_->clearReusedRegion(
+        memory.storage, memory.pointer_offset, memory.data_offset);
 }
 
 void LayeredFsController::failInstallation(Result result) {
@@ -471,6 +531,11 @@ void LayeredFsController::writeStatusFile() const {
                 "LayeredFS: off. Giving a game its mods failed "
                 "(result 0x%x).\n", static_cast<unsigned>(status.result));
             break;
+        case HenLayeredFsDisabledReason_ReloadNeedsRestart:
+            length = std::snprintf(text, sizeof(text),
+                "LayeredFS: off after reloading kaiHEN. Restart the console "
+                "to use mods.\n");
+            break;
         default:
             length = std::snprintf(text, sizeof(text),
                 "LayeredFS: off (result 0x%x).\n",
@@ -503,6 +568,10 @@ void LayeredFsController::stepInstallation() {
     case HenLayeredFsPhase_Waiting: {
         if (!enabled_) {
             disable(HenLayeredFsDisabledReason_UserSwitch, 0);
+            return;
+        }
+        if (carry_.state == HenLayeredFsCarryState_Unusable) {
+            disable(HenLayeredFsDisabledReason_ReloadNeedsRestart, 0);
             return;
         }
         status_.phase = HenLayeredFsPhase_Preparing;

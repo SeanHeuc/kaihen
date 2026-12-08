@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 
 #include <switch.h>
@@ -7,6 +22,8 @@
 #include "sm_proxy.hpp"
 #include "layeredfs_controller.hpp"
 #include "plugin_launcher.hpp"
+#include "hen_reloader.hpp"
+#include "ro_reloader.hpp"
 #include "config.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 
@@ -25,8 +42,11 @@ class HenServer {
     /// Registers mig:usr.
     Result initialize();
 
-    /// Serves requests until a kernel call fails.
+    /// Serves requests until a kernel call fails, or a new HEN takes over.
     Result run();
+    /// True when run() returned because a new HEN takes over. The process
+    /// must then end without destroying this object.
+    bool replaced() const { return exit_requested_; }
 
   private:
     static constexpr u32 MaxSessions = 16;
@@ -97,11 +117,12 @@ class HenServer {
         u64 process_id = 0;
         /// It was asked to exit. Its service is no longer listed: a request
         /// to a plugin that is closing could block HEN. The control session
-        /// is kept here until the process is gone.
+        /// is kept here until the process is gone, unless an exit request
+        /// without an answer has it.
         bool closing = false;
         Handle closing_control = INVALID_HANDLE;
     };
-    /// As many as the bootstrap records in plugin-status.txt.
+    /// As many as the bootstrap records in plugin-status.txt (MaxStatusPlugins).
     static constexpr u32 MaxPluginProcesses = 2 * HEN_MAX_PLUGINS;
 
     // The loop
@@ -135,6 +156,7 @@ class HenServer {
 
     // Plugin actions
     void findStartupPlugins();
+    Result readPluginStatus(char* text, u64* out_size);
     void addPluginProcess(const HenPluginName& name, u64 process_id);
     void removePluginProcess(const HenPluginName& name);
     PluginProcess* findPluginProcess(const HenPluginName& name);
@@ -143,6 +165,40 @@ class HenServer {
     void beginPluginAction();
     void finishPluginAction(const PluginLauncher::Outcome& outcome);
     HenPluginActionStatus pluginActionStatus() const;
+
+    // HEN reloads, in the old HEN
+    Result requestReload();
+    Result requestReloadFromApplication(u32 index, Handle* out_client);
+    bool withdrawReload();
+    void closeReloadClient();
+    void stepReload();
+    Result beginReload();
+    Result openOwnSession(Handle* out_client);
+    /// PM may not answer while a plugin's launch or a reload holds Loader.
+    bool launchesProcess() const {
+        return launcher_.ownsGate() || reloader_.busy() || ro_reloader_.busy();
+    }
+    HenReloadStatus reloadStatus() const;
+    HenLayeredFsStatus layeredFsStatus() const;
+    HenApplicationLaunchStatus launchStatus() const;
+    void writeReloadFile() const;
+
+    // HEN reloads, in the new HEN
+    Result prepareTakeover(const HenReloadBegin& begin);
+    Result adoptReloadClient(Handle session, Handle process);
+    Result finishTakeover(const HenReloadFinish& finish);
+    void stepTakeover();
+    void beginRoReload();
+    void stepRoReload();
+    /// The old RO is gone and the new one does not answer.
+    bool roLost() const {
+        return reload_status_.phase == HenReloadPhase_Failed &&
+            reload_status_.stage == HenReloadStage_ReplaceRo;
+    }
+    void continueTakeover();
+    void findReloadPlugins();
+    Result listReloadPlugins();
+    void stepReloadPlugins();
 
     Handle port_ = INVALID_HANDLE;
     Handle fs_root_ = INVALID_HANDLE;
@@ -167,7 +223,43 @@ class HenServer {
     PluginProcess processes_[MaxPluginProcesses] = {};
     u32 process_count_ = 0;
     bool startup_plugins_found_ = false;
+    u32 startup_attempts_ = 0;
+    u64 startup_next_attempt_ = 0;
     HenPluginActionRequest action_ = {};
     HenPluginActionStatus action_status_ = {};
     u64 action_deadline_ = 0;
+    /// Borrows the members above it.
+    HenReloader reloader_;
+    RoReloader ro_reloader_;
+    RoReloader::Outcome ro_outcome_ = {};
+    HenReloadStatus reload_status_ = {};
+    u64 reload_next_check_ = 0;
+    bool exit_requested_ = false;
+    /// The application that stays open during the reload, or zero. The old
+    /// HEN also has the server end of its session with the new one, and the
+    /// index of its session with this one. Once the application closes that
+    /// session, the index is MaxSessions and its process handle, which the
+    /// reloader's thread may still copy, is kept here.
+    u64 reload_client_process_ = 0;
+    Handle reload_client_session_ = INVALID_HANDLE;
+    u32 reload_client_index_ = MaxSessions;
+    Handle reload_client_handle_ = INVALID_HANDLE;
+    /// What the status commands answer during a reload, whose thread changes
+    /// LayeredFS's own.
+    HenLayeredFsStatus reload_layeredfs_status_ = {};
+    HenApplicationLaunchStatus reload_launch_status_ = {};
+    /// The HEN that this one replaces, until it has exited.
+    u64 old_hen_process_ = 0;
+    bool takeover_finished_ = false;
+    u64 takeover_deadline_ = 0;
+    /// The old HEN left nothing in FS that its RO still has to undo.
+    bool takeover_clean_ = false;
+    /// The plugins to start after a reload, or null.
+    HenPluginName* reload_plugins_ = nullptr;
+    /// Why /kaihen/plugins could not be read, or zero.
+    Result reload_list_result_ = 0;
+    u32 reload_plugin_count_ = 0;
+    u32 reload_plugin_next_ = 0;
+    u32 reload_plugin_attempts_ = 0;
+    bool reload_plugin_starting_ = false;
 };

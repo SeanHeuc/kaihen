@@ -238,6 +238,22 @@ typedef enum {
     HenHomebrewCommand_GetRunningPluginName = 102,
     /// Takes HenPluginName and returns HenPluginProcess.
     HenHomebrewCommand_GetPluginProcess = 103,
+    /// Returns HenReloadStatus.
+    HenHomebrewCommand_GetReloadStatus = 105,
+    /// Withdraws a reload that has changed nothing yet. One that is already
+    /// running then ends with HenReloadPhase_Failed. Returns NotFound when
+    /// there is none, or when it may be too late: GetReloadStatus says what
+    /// happens.
+    HenHomebrewCommand_CancelReload = 106,
+    /// Replaces the running HEN with /kaihen/bin/hen/main and RO with
+    /// /kaihen/bin/ro/main, without a restart of the console, and starts the
+    /// plugins again. The calling application stays open; HEN waits until no
+    /// other one runs. Returns a session that the new HEN answers, as this one
+    /// is answered now. It closes when the reload fails. Closing the session
+    /// that the command was sent on, as the application's exit does, withdraws
+    /// the reload as CancelReload does. Plugins cannot use it. A HEN without it
+    /// answers KAIHEN_RESULT_UNKNOWN_COMMAND.
+    HenHomebrewCommand_ReloadHenFromApplication = 107,
 } HenHomebrewCommand;
 
 typedef enum {
@@ -296,6 +312,41 @@ typedef struct {
     u32 outcome;    ///< HenPluginOutcome
     u64 process_id; ///< The plugin's new process, or zero.
 } HenPluginActionStatus;
+
+typedef enum {
+    HenReloadPhase_None,     ///< No reload was asked for.
+    HenReloadPhase_Waiting,  ///< Waiting for the running application to close.
+    HenReloadPhase_Running,  ///< This HEN is starting the new one.
+    HenReloadPhase_Failed,   ///< result and stage say why. The old HEN goes on.
+    HenReloadPhase_Plugins,  ///< This HEN is the new one, and starts the plugins.
+    HenReloadPhase_Finished, ///< This HEN is the new one, and has finished.
+} HenReloadPhase;
+
+/// The step a reload reached.
+typedef enum {
+    HenReloadStage_None,
+    HenReloadStage_CheckRo,      ///< The running RO is too old: restart the console.
+    HenReloadStage_StartProcess, ///< Reading the file and starting the new HEN.
+    HenReloadStage_HandOver,     ///< The new HEN took no handover from this one.
+    HenReloadStage_CheckIdle,    ///< An application was started meanwhile.
+    HenReloadStage_LayeredFs,    ///< Taking LayeredFS out of FS.
+    HenReloadStage_Plugins,      ///< Stopping the plugins.
+    HenReloadStage_SwitchRo,
+    HenReloadStage_Finish,
+    /// The new HEN replaces RO. With HenReloadPhase_Finished, the old RO still
+    /// runs, and result says why. With HenReloadPhase_Failed, RO is gone, and
+    /// the console must be restarted.
+    HenReloadStage_ReplaceRo,
+} HenReloadStage;
+
+typedef struct {
+    u32 phase;            ///< HenReloadPhase
+    u32 stage;            ///< HenReloadStage
+    Result result;
+    u32 reload_count;     ///< Reloads since the console started.
+    u32 plugins_started;  ///< By this HEN, after a reload.
+    u32 plugins_failed;
+} HenReloadStatus;
 
 typedef enum {
     HenPluginState_Stopped,
@@ -357,6 +408,9 @@ typedef enum {
     /// (A slow preparation does not disable LayeredFS: that launch starts
     /// without its view, as GetApplicationLaunchStatus reports.)
     HenLayeredFsDisabledReason_PublicationFailed = 3,
+    /// HEN was reloaded, and the old one could not take all of LayeredFS out
+    /// of FS. Mods work again after a restart of the console.
+    HenLayeredFsDisabledReason_ReloadNeedsRestart = 4,
 } HenLayeredFsDisabledReason;
 
 typedef struct {

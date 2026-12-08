@@ -1,8 +1,24 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include <cstring>
 #include <switch.h>
 #include "game_arm.hpp"
 #include "layeredfs_heap_channel.hpp"
+#include "../../common/control.h"
 #include "../../layeredfs/codefs_bindings.hpp"
 #include "../../layeredfs/program_id.hpp"
 #include "../../common/package.hpp"
@@ -30,9 +46,17 @@ constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// a second, while the game runs.
 constexpr u32 CaptureAttempts = 20;
 constexpr u64 CaptureIntervalNs = 1000000000;
+constexpr HidNpadIdType InputIds[] = {
+    HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+    HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+    HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+};
 /// How long sampleOverrideButton waits for each controller to post a new
 /// sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
+/// How long Loader stays parked for a game's second code mount. It never
+/// comes when Loader was parked between the two.
+constexpr u64 SecondMountWaitNs = 5000000000;
 
 /// Switch 2 games and Switch 2 Editions (04 IDs) and Switch 1 games (01).
 bool isApplicationProgram(u64 program_id) {
@@ -178,12 +202,38 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     return 0;
 }
 
+Result GameArm::handOver(Service* hen) const {
+    R_UNLESS(started_, UnexpectedState);
+    // This HEN has completed the bootstrap's pending restore.
+    HenGameConfig config = configuration_;
+    config.bootstrap_restore_pending = 0;
+    R_TRY(henConfigureGame(hen, &config));
+    R_TRY(henAdoptGameHandles0(hen, memory_config_.storage, gate_config_.workers));
+    const Handle handles[] = {
+        gate_config_.server_copy, gate_config_.event_read, gate_config_.event_write,
+        monitor_, reader_session_, filesystem_process_, filesystem_notifier_,
+    };
+    R_TRY(henAdoptGameHandles1(hen, handles));
+    R_TRY(henAdoptLoaderRoot(hen, loader_root_));
+    return henStartGameArm(hen, CUR_PROCESS_HANDLE);
+}
+
 Result GameArm::setLayeredFsBindingTable(u64 address) {
     R_UNLESS(started_ && memory_ && state_ == State::WaitForInput,
              UnexpectedState);
     R_UNLESS(!layeredfs_binding_table_ && address && !(address & 7),
              UnexpectedState);
     layeredfs_binding_table_ = address;
+    return 0;
+}
+
+Result GameArm::replaceReaderSession(Handle session) {
+    if (!started_ || memory_) {
+        svcCloseHandle(session);
+        return UnexpectedState;
+    }
+    ounce::closeHandle(&reader_session_);
+    reader_session_ = session;
     return 0;
 }
 
@@ -194,6 +244,21 @@ bool GameArm::canInstallLayeredFs() const {
 bool GameArm::gateIsFree() const {
     return started_ && memory_ &&
         (state_ == State::WaitForInput || state_ == State::WaitExit);
+}
+
+bool GameArm::releasePackage() {
+    if (!package_) return true;
+    if (state_ != State::WaitExit) return false;
+    ounce::DomainEntry entries[ounce::MaxDomainEntries];
+    u32 count = 0;
+    GameMount mount(*memory_, mount_config_);
+    if (R_FAILED(mount.snapshot(entries, count)) ||
+        containsEntry(entries, count, code_.address)) {
+        return false;
+    }
+    package_->close();
+    package_.reset();
+    return R_SUCCEEDED(publishCodeFsDonor(0));
 }
 
 bool GameArm::holdsLoader() const {
@@ -387,14 +452,23 @@ Result GameArm::openPackage() {
     return 0;
 }
 
+/// Only PM's answer that there is no application counts as none.
+bool GameArm::applicationRunning() const {
+    u64 process_id = 0;
+    return pmdmntGetApplicationProcessId(&process_id) != ProcessNotFound;
+}
+
+/// Parks Loader while the button is held and no application runs. The button
+/// must still be held when a game's first code mount arrives.
 Result GameArm::waitForInput() {
-    if (sampleOverrideButton() != InputChoice::Pressed) {
+    if (sampleOverrideButton() != InputChoice::Pressed || applicationRunning()) {
         return 0;
     }
 
     if (!policy_ready_) {
         // The first R launch stays stock. PM identifies the running title,
         // then its live CodeFS supplies the signed policy for later launches.
+        // waitForProcess() gives up when the button is let go before that.
         capture_pending_ = true;
         capture_attempts_ = 0;
         capture_next_tick_ = 0;
@@ -413,7 +487,8 @@ Result GameArm::parkGate() {
     Result rc = gate_->park();
     trace_.write(GameTracePoint_GateParked, rc, gate_->diagnosticStep());
     if (R_FAILED(rc)) {
-        return restoreGate(rc);
+        // Tried again while the button is held.
+        return restoreGate(rc, State::OpenPackage);
     }
     status_.phase = HenGamePhase_WaitingForGame;
     state_ = State::WaitRequest;
@@ -464,12 +539,7 @@ Result GameArm::initializeInput() {
         R_TRY(hidActivateNpadWithRevision(NativeNpadRevision));
         const u32 styles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
         R_TRY(hidSetSupportedNpadStyleSet(styles));
-        const HidNpadIdType ids[] = {
-            HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
-            HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
-            HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
-        };
-        return hidSetSupportedNpadIdType(ids, sizeof(ids) / sizeof(ids[0]));
+        return hidSetSupportedNpadIdType(InputIds, sizeof(InputIds) / sizeof(InputIds[0]));
     };
     const Result rc = configure();
     if (R_FAILED(rc)) {
@@ -479,12 +549,23 @@ Result GameArm::initializeInput() {
     return rc;
 }
 
+/// Whether the last sample of a connected controller has the button. Unlike
+/// sampleOverrideButton() it does not wait, so a controller that posts its
+/// samples late still counts as holding it, and Loader is not kept waiting.
+bool GameArm::overrideButtonHeld() const {
+    for (HidNpadIdType id : InputIds) {
+        HidNpadSystemExtState state = {};
+        if (hidGetNpadStatesSystemExt(id, &state, 1) == 1 &&
+            (state.attributes & HidNpadAttribute_IsConnected) &&
+            (state.buttons & override_button_)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 GameArm::InputChoice GameArm::sampleOverrideButton() {
-    constexpr HidNpadIdType ids[] = {
-        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
-        HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
-        HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
-    };
+    const auto& ids = InputIds;
     u64 previous[sizeof(ids) / sizeof(ids[0])] = {};
     bool baseline_valid[sizeof(ids) / sizeof(ids[0])] = {};
     for (size_t index = 0; index < sizeof(ids) / sizeof(ids[0]); index++) {
@@ -533,7 +614,12 @@ Result GameArm::receiveGameMount() {
         bool ready = false;
         rc = gate_->pending(ready);
         if (R_FAILED(rc)) return restoreGate(rc);
-        if (!ready) return 0;
+        if (!ready) {
+            const bool give_up = status_.mounts == 0
+                                     ? !overrideButtonHeld()
+                                     : armGetSystemTick() >= second_mount_deadline_;
+            return give_up ? restoreGate(0, State::OpenPackage) : 0;
+        }
         trace_.write(GameTracePoint_RequestReady, 0, status_.mounts);
 
         rc = mount_->snapshot(before_step_, before_step_count_);
@@ -581,6 +667,10 @@ Result GameArm::receiveGameMount() {
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
+    if (kind != GameRequest::Other && status_.mounts == 0 && !overrideButtonHeld()) {
+        // Let go before the game started: it starts as it would without R.
+        return restoreGate(0, State::OpenPackage);
+    }
     if ((kind == GameRequest::UnsupportedGame ||
          kind == GameRequest::Switch1Game) && status_.mounts == 0) {
         // While the gate is parked, each of Loader's FS requests waits for
@@ -610,6 +700,7 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 0) {
         first_ = added;
         status_.mounts = 1;
+        second_mount_deadline_ = armGetSystemTick() + armNsToTicks(SecondMountWaitNs);
         return 0;
     }
     // first_closed_ proves the first CodeFS object is gone. Loader may reuse
@@ -622,8 +713,8 @@ Result GameArm::receiveGameMount() {
 
     code_ = added;
     status_.mounts = 2;
-    // Opening a game without R never parks Loader. Once R arms a request,
-    // the selection stays latched through both CodeFS mounts.
+    // Opening a game without R never parks Loader. Once R is held at the
+    // first CodeFS mount, the selection stays latched through the second.
     package_.emplace(*memory_, filesystem_root_);
     rc = package_->open(GamePackagePath, current_mount_);
     trace_.write(GameTracePoint_PackageOpened, rc);
@@ -646,6 +737,7 @@ Result GameArm::waitForProcess() {
     Result rc = active_title_ ? pmdmntGetProcessId(&pid, active_title_)
                               : pmdmntGetApplicationProcessId(&pid);
     if (rc == ProcessNotFound) {
+        if (capture_pending_ && !overrideButtonHeld()) state_ = State::OpenPackage;
         return 0;
     }
     if (R_FAILED(rc) || !pid) {

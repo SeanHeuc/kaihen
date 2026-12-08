@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "fs_image.hpp"
 
 #include <cstring>
@@ -59,7 +74,7 @@ Result checkHookBytes(Service* ro, Handle process, u64 text_base,
 }
 
 Result findHeapEnd(Service* ro, Handle process, u64 base, u64 capacity,
-                   u64* size) {
+                   u64 growth, u64* size) {
     u64 address = base;
     for (u32 region = 0; region < 4096; region++) {
         MemoryInfo info = {};
@@ -67,8 +82,8 @@ Result findHeapEnd(Service* ro, Handle process, u64 base, u64 capacity,
         if (info.addr != address || !info.size) return InvalidImage;
         const u64 used = address - base;
         if (info.type == MemType_Unmapped) {
-            if (used > capacity || capacity - used < FsHeapExpansion ||
-                info.size < FsHeapExpansion) return InvalidImage;
+            if (used > capacity || capacity - used < growth ||
+                info.size < growth) return InvalidImage;
             *size = used;
             return 0;
         }
@@ -81,7 +96,7 @@ Result findHeapEnd(Service* ro, Handle process, u64 base, u64 capacity,
 
 } // namespace
 
-Result qualifyFsImage(Service* ro, Handle fs_process,
+Result qualifyFsImage(Service* ro, Handle fs_process, u64 heap_growth,
                       QualifiedFsImage* output, FsImageStep* step) {
     if (!ro || !output || !step || fs_process == INVALID_HANDLE)
         return InvalidImage;
@@ -107,11 +122,11 @@ Result qualifyFsImage(Service* ro, Handle fs_process,
     *step = FsImageStep::MemoryBudget;
     R_TRY(svcGetInfo(&total, InfoType_TotalMemorySize, fs_process, 0));
     R_TRY(svcGetInfo(&used, InfoType_UsedMemorySize, fs_process, 0));
-    if (used > total || total - used < FsHeapExpansion ||
+    if (used > total || total - used < heap_growth ||
         found.heap_capacity < FsHeapExpansion) return InvalidImage;
     *step = FsImageStep::HeapEnd;
     R_TRY(findHeapEnd(ro, fs_process, found.heap_base,
-                      found.heap_capacity, &found.heap_size));
+                      found.heap_capacity, heap_growth, &found.heap_size));
     *output = found;
     return 0;
 }

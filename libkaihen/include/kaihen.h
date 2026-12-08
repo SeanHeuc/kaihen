@@ -328,6 +328,40 @@ NX_INLINE Result henGetPluginProcess(Service* s, const HenPluginName* name,
     return serviceDispatchInOut(s, HenHomebrewCommand_GetPluginProcess, *name, *out);
 }
 
+/// Replaces the running HEN and RO with the ones in /kaihen/bin and restarts
+/// the plugins, while the calling application stays open. Only the new HEN
+/// answers on *out, so a request waits there until it has started; the
+/// session closes when the reload fails. Meanwhile henGetReloadStatus works
+/// on s until the old HEN exits. Keep s open until then: closing it withdraws
+/// the reload when that is still possible. Afterwards every session that the
+/// program got from the old HEN is gone, its service manager included: the
+/// program must exit to the HOME Menu, not to its loader. Its session with RO
+/// is gone too, and it must not use it or RO's services during the reload.
+NX_INLINE Result henReloadFromApplication(Service* s, Service* out) {
+    Handle session = INVALID_HANDLE;
+    Result rc = serviceDispatch(s, HenHomebrewCommand_ReloadHenFromApplication,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = &session,
+    );
+    if (R_SUCCEEDED(rc)) {
+        // serviceCreate would ask for the pointer buffer size, and wait.
+        *out = (Service){0};
+        out->session = session;
+        out->own_handle = 1;
+    }
+    return rc;
+}
+
+/// Gets the state of the last reload. After one, the new HEN answers.
+NX_INLINE Result henGetReloadStatus(Service* s, HenReloadStatus* out) {
+    return serviceDispatchOut(s, HenHomebrewCommand_GetReloadStatus, *out);
+}
+
+/// Withdraws a reload that has changed nothing yet.
+NX_INLINE Result henCancelReload(Service* s) {
+    return serviceDispatch(s, HenHomebrewCommand_CancelReload);
+}
+
 //-----------------------------------------------------------------------------
 // The running application's memory, through RO's ro:dmnt service, as
 // Atmosphère's dmnt:cht gives a cheat program. RO answers only for an

@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 // The checks of plugin files: incomplete NSOs and plugin-status.txt.
 #include <assert.h>
 #include <string.h>
@@ -42,10 +57,31 @@ void testStatusFile() {
     assert(!ounce::nextStartedPlugin(&cursor, end, name, sizeof(name)));
 }
 
+void testNames() {
+    assert(ounce::samePluginName("Foo-1", "foo-1"));
+    assert(ounce::samePluginName("", ""));
+    assert(!ounce::samePluginName("foo", "foo2"));
+    assert(!ounce::samePluginName("foo2", "foo"));
+    assert(!ounce::samePluginName("foo[", "foo{"));
+}
+
+void testStatusLimits() {
+    static char text[ounce::MaxStatusSize + 1];
+    memset(text, 'a', sizeof(text));
+    assert(ounce::isCompletePluginStatus(text, 0));
+    assert(ounce::isCompletePluginStatus(text, ounce::MaxStatusSize - 1));
+    assert(!ounce::isCompletePluginStatus(text, ounce::MaxStatusSize));
+    memset(text, '\n', ounce::MaxStatusPlugins);
+    assert(ounce::isCompletePluginStatus(text, ounce::MaxStatusPlugins - 1));
+    assert(!ounce::isCompletePluginStatus(text, ounce::MaxStatusPlugins));
+}
+
 } // namespace
 
 int main() {
     testNso();
     testStatusFile();
+    testNames();
+    testStatusLimits();
     return 0;
 }

@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 
 #include <switch.h>
@@ -8,6 +23,7 @@
 #include "launch_watchdog.hpp"
 #include "sm_proxy.hpp"
 #include "config.hpp"
+#include "../../common/hen_reload.h"
 #include "../../layeredfs/codefs_bindings.hpp"
 
 class LayeredFsInstallation;
@@ -48,6 +64,24 @@ class LayeredFsController {
     /// being installed, no launch is held, and FS is safe.
     bool canPause() const;
 
+    /// What an earlier HEN left in FS. Set before the first step().
+    void setCarry(const HenLayeredFsCarry& carry) { carry_ = carry; }
+    /// True once LayeredFS is installed, switched off, or has failed.
+    bool settled() const;
+    /// True when a HEN reload may take LayeredFS out of FS.
+    bool canRemove() const { return canPause() && settled(); }
+    /// Withdraws the last game's view, for a HEN reload. An application that
+    /// was started in place of a modded game has one. When something still
+    /// has that RomFS open after a while, the view stays, and the open RomFS
+    /// is the game's own once LayeredFS has been removed.
+    void retireViews();
+    /// True when PM holds a new application. It makes no PM call.
+    bool launchArrived() const { return application_hook_.launchArrived(); }
+    /// LayeredFsInstallation::uninstall(), for a HEN reload.
+    Result remove(HenLayeredFsCarry* carry, bool* changed);
+    /// Stops holding new applications, for a HEN reload. Asks PM.
+    void releaseLaunches() { application_hook_.release(); }
+
     /// The reply of GetLayeredFsStatus.
     HenLayeredFsStatus status() const;
     /// The reply of GetApplicationLaunchStatus.
@@ -87,6 +121,7 @@ class LayeredFsController {
     Service ro_ = {};
     HenLayeredFsStatus status_ = {HenLayeredFsPhase_Waiting, 0, 0};
     bool enabled_ = true;
+    HenLayeredFsCarry carry_ = {};
     LayeredFs::CodeFsModuleSettings module_settings_ = {};
     u64 last_prepared_process_ = 0;
     u64 overlay_process_id_ = 0;

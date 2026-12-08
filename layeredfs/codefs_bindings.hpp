@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #pragma once
 
 #include "codefs_mount.hpp"
@@ -88,6 +103,10 @@ struct CodeFsFileBinding {
 // FS-owned writable memory, separate from the mapped RX resident. An object
 // may be prepared by one worker while other workers forward it natively.
 struct CodeFsBindingTable {
+    // FS workers inside a hook entry. entry_count.h changes it at the
+    // table's address, so it stays the first field. The RomFS entries also
+    // count themselves in ResidentRoot::in_flight.
+    uint64_t active_entries;
     uint32_t claim_lock;
     uint32_t directory_claim_lock;
     uint32_t file_claim_lock;
@@ -106,6 +125,8 @@ struct CodeFsBindingTable {
     CodeFsDirectoryBinding directories[CodeFsDirectoryCapacity];
     CodeFsFileBinding files[CodeFsFileCapacity];
 };
+
+static_assert(__builtin_offsetof(CodeFsBindingTable, active_entries) == 0);
 
 enum class CodeFsBindingLookup {
     Missing,

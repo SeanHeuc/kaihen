@@ -8,6 +8,15 @@
  */
 .arch armv8.5-a
 #include "resident_memory_layout.h"
+#if defined(LAYEREDFS_BUILTIN)
+#include "entry_count.h"
+#else
+/* HEN never unmaps the temporary resident while its hooks are in use. */
+.macro resident_enter
+.endm
+.macro resident_leave
+.endm
+#endif
 
 .section .text.layeredfs_read_entry, "ax", %progbits
 .balign 4
@@ -18,7 +27,9 @@ layeredfsReadEntry:
     pacibsp
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    resident_enter
     bl layeredfsReadDispatch
+    resident_leave
     ldp x29, x30, [sp], #16
     retab
 .size layeredfsReadEntry, . - layeredfsReadEntry
@@ -31,7 +42,9 @@ layeredfsSizeEntry:
     bti jc
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    resident_enter
     bl layeredfsSizeDispatch
+    resident_leave
     ldp x29, x30, [sp], #16
     retab
 .size layeredfsSizeEntry, . - layeredfsSizeEntry
@@ -52,7 +65,9 @@ layeredfsSizeEntry:
     str x0, [sp, #16]
     mov x29, sp
     mov x1, x19
+    resident_enter
     bl layeredfsBindOpenResult
+    resident_leave
     ldr x0, [sp, #16]
     ldp x29, x30, [sp], #32
     ldr x16, \continuation
@@ -77,7 +92,9 @@ layeredfsRetireEntry:
     stp x29, x30, [sp, #-32]!
     str x0, [sp, #16]
     mov x29, sp
+    resident_enter
     bl layeredfsRetireStorage
+    resident_leave
     ldr x0, [sp, #16]
     ldp x29, x30, [sp], #32
     ldr x16, layeredfsRetireContinuation
@@ -169,14 +186,19 @@ layeredfsProbeFlushCodePage:
 layeredfsMappedSelfTest:
     bti c
 #if defined(LAYEREDFS_BUILTIN)
-    stp x29, x30, [sp, #-16]!
+    stp x29, x30, [sp, #-32]!
     mov x29, sp
+    /* Nonzero when an earlier HEN already pinned the SD filesystem. */
+    ldr x12, [x0]
+    str x12, [sp, #16]
 #endif
     ldr x9, layeredfsContext
     cbz x9, 1f
     ldr x10, [x9]
     cbz x10, 1f
-    mov x2, xzr
+    /* The control page is R here. Making it RW shows HEN that this code ran,
+     * and leaves the whole heap region reusable after a HEN reload. */
+    mov x2, #3
     mov x1, #0x1000
     svc #2
 #if defined(LAYEREDFS_BUILTIN)
@@ -185,8 +207,11 @@ layeredfsMappedSelfTest:
      * self-test. Its domain clone qualified both vtable pointers and the
      * reference count; HEN also checked this build's AddRef text bytes.
      * Pin the FS-owned object before HEN may exit: the first vtable's
-     * slot 0 is AddRef, and the interface is object+8.
+     * slot 0 is AddRef, and the interface is object+8. A reloaded HEN hands
+     * on the object that is pinned already.
      */
+    ldr x12, [sp, #16]
+    cbnz x12, 2f
     ldr x10, layeredfsSdFilesystem
     cbz x10, 1f
     sub x0, x10, #8
@@ -194,12 +219,12 @@ layeredfsMappedSelfTest:
     ldr x11, [x11]
     blr x11
     mov w0, wzr
-2:  ldp x29, x30, [sp], #16
+2:  ldp x29, x30, [sp], #32
 #endif
     ret
 1:  mov w0, #0x401
 #if defined(LAYEREDFS_BUILTIN)
-    ldp x29, x30, [sp], #16
+    ldp x29, x30, [sp], #32
 #endif
     ret
 .size layeredfsMappedSelfTest, . - layeredfsMappedSelfTest

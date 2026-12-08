@@ -80,8 +80,11 @@ version 14:
 | 101 `GetPluginActionStatus` | the progress and result of the last plugin action |
 | 102 `GetRunningPluginName` | the running plugins, with or without IPC |
 | 103 `GetPluginProcess` | whether a plugin runs, and its process ID |
+| 105 `GetReloadStatus` | the progress and result of the last reload |
+| 106 `CancelReload` | nothing; withdraws a reload that has changed nothing yet |
+| 107 `ReloadHenFromApplication` | a session with the new HEN, which replaces this one while the calling application stays open |
 
-A HEN without commands 100 to 103 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
+A HEN without commands 100 to 103 or 105 to 107 answers `KAIHEN_RESULT_UNKNOWN_COMMAND`.
 
 The FS root is already initialized. libounce installs it as the `fsp-srv`
 override and clones it without sending `SetCurrentProcess`, which would
@@ -105,6 +108,35 @@ root as its `fsp-ldr` override, so `fsldrInitialize` and
 Loader's object. A program without libounce's Switch 2 mark gets no
 override.
 
+## Reloading HEN
+
+HEN can replace itself without a restart of the console
+(`source/hen_reloader.cpp`). A homebrew app asks for it with
+`ReloadHenFromApplication` and stays open meanwhile. It must then close to
+the HOME Menu: hbmenu's sessions with the old HEN are gone.
+
+1. HEN starts the new HEN beside itself, as it starts a plugin, and copies it
+   every handle that the bootstrap gave. Up to here a failure ends the new
+   process and the old HEN goes on. So does closing the app that asked, or
+   `CancelReload`. From the next step on the reload finishes without the app.
+2. With Loader's FS requests held, it removes LayeredFS's entry branches from
+   FS, waits until no FS worker is in the resident, and removes the rest. The
+   6 MiB that LayeredFS added to FS's heap stay, and the new HEN uses them
+   again, so FS does not grow with each reload. Only a HEN that needs a larger
+   region adds its own.
+3. It stops the plugins, points RO at the new HEN and exits.
+4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
+   `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
+   the new one. Up to the old RO's end a failure leaves it running.
+5. It reads `kaihen.ini`, installs its own LayeredFS and starts
+   `/kaihen/plugins`.
+
+When LayeredFS cannot be removed completely, the new HEN runs without mods
+until the console restarts. `/kaihen/hen-reload.txt` has the last reload's
+result. The bootstrap only runs when the console starts, so there is nothing
+of it to reload. The first installation of a HEN that can reload needs a
+restart.
+
 ## SM proxy
 
 Programs never receive FS's SM session: SM closes a session after a request
@@ -122,6 +154,11 @@ only that program's session.
 When the player holds R while starting a native game, HEN lets the game's
 process start with the homebrew loader in place of the game. The first such
 launch runs the game normally while HEN saves its signed policy to the SD
-card; later launches start hbloader, which runs hbmenu. A Switch 1 game
-mounts its code with content attributes 0, so the capture tries both 1 and
-0.
+card; later launches start hbloader, which runs hbmenu. Only a Switch 2
+(04) program supplies that policy: a Switch 1 game, or a Switch 2 Edition
+running its Switch 1 program, is served through LayeredFS's rtld and needs
+no saved policy.
+
+R must be held until the game starts. HEN parks Loader only while R is held
+and no application runs, so R pressed in a game, or let go in the HOME Menu,
+does nothing.

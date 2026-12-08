@@ -1,5 +1,20 @@
-/* SPDX-License-Identifier: GPL-2.0-only
- * Built-in CodeFS entry points.
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* Built-in CodeFS entry points.
  * Each original FS entry begins with PACIBSP. The staged callable-original
  * continuation repeats it. HEN fills the slots below from its profile of the
  * qualified FS image before mapping this image RX (resident_image.hpp).
@@ -7,6 +22,8 @@
  * image is placed.
  */
 .arch armv8.5-a
+
+#include "entry_count.h"
 
 .macro codefs_call name, implementation
 .section .text.\name, "ax", %progbits
@@ -18,7 +35,9 @@
     pacibsp
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    resident_enter
     bl \implementation
+    resident_leave
     ldp x29, x30, [sp], #16
     retab
 .size \name, . - \name
@@ -47,6 +66,7 @@ layeredfsCodeFsMountEntry:
     mov x29, sp
     str x1, [sp, #16]
     str x4, [sp, #32]
+    resident_enter
     ldr x16, layeredfsCodeFsMountOriginal
     cbz x16, 1f
     blr x16
@@ -57,7 +77,8 @@ layeredfsCodeFsMountEntry:
     ldr x0, [sp, #24]
     b 2f
 1:  mov w0, #0x401
-2:  ldp x29, x30, [sp], #48
+2:  resident_leave
+    ldp x29, x30, [sp], #48
     retab
 .size layeredfsCodeFsMountEntry, . - layeredfsCodeFsMountEntry
 
@@ -72,7 +93,9 @@ layeredfsCodeFsMountEntry:
 layeredfsCodeFsReleaseEntry:
     bti jc
     stp x0, x30, [sp, #-16]!
+    resident_enter
     bl layeredfsRetireCodeFsMount
+    resident_leave
     ldp x0, x30, [sp], #16
     ldr x16, layeredfsCodeFsReleaseOriginal
     br x16
@@ -89,7 +112,9 @@ layeredfsCodeFsReleaseEntry:
 layeredfsCodeFsDirectoryReleaseEntry:
     bti jc
     stp x0, x30, [sp, #-16]!
+    resident_enter
     bl layeredfsRetireCodeFsDirectory
+    resident_leave
     ldp x0, x30, [sp], #16
     ldr x16, layeredfsCodeFsDirectoryReleaseOriginal
     br x16

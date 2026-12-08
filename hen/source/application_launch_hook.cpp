@@ -1,4 +1,19 @@
-// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) ouncebrew
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include <switch.h>
 #include <switch/arm/counter.h>
 #include "application_launch_hook.hpp"
@@ -6,30 +21,49 @@
 namespace {
 
 constexpr Result ProcessNotFound = MAKERESULT(15, 1);
+constexpr Result ProcessAlreadyStarted = MAKERESULT(15, 2);
 constexpr u64 RegistrationRetryNs = 1000000000;
+constexpr u64 ReleaseRetryNs = 50000000;
+constexpr u32 ReleaseAttempts = 100;
 
 } // namespace
 
 ApplicationLaunchHook::~ApplicationLaunchHook() {
-    // If a creation event has arrived, the application must be released
-    // before the registration is cleared or this process exits.
-    if (state_ == State::WaitingForEvent && R_SUCCEEDED(eventWait(&event_, 0))) {
+    release();
+}
+
+/// eventWait would clear the event, and step() would miss the launch.
+bool ApplicationLaunchHook::launchArrived() const {
+    return holdingLaunch() || (state_ == State::WaitingForEvent &&
+        R_SUCCEEDED(svcWaitSynchronizationSingle(event_.revent, 0)));
+}
+
+/// An application that PM holds must be started before this process exits.
+/// One can arrive until the registration is gone, so the event is checked
+/// after that.
+void ApplicationLaunchHook::release() {
+    if (state_ == State::Unregistered) return;
+    pmdmntClearHook(2);
+    if (state_ == State::WaitingForEvent && R_SUCCEEDED(eventWait(&event_, 0)))
         state_ = State::WaitingForProcessId;
-    }
-    if (state_ == State::WaitingForProcessId) {
+    for (u32 attempt = 0; holdingLaunch() && attempt < ReleaseAttempts; attempt++) {
+        if (attempt) svcSleepThread(ReleaseRetryNs);
         u64 process_id = 0;
-        if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&process_id))) {
+        if (state_ == State::WaitingForProcessId &&
+            R_SUCCEEDED(pmdmntGetApplicationProcessId(&process_id)) && process_id) {
             status_.process_id = process_id;
             state_ = State::ResumePending;
         }
+        if (state_ == State::ResumePending) {
+            status_.resume_result = pmdmntStartProcess(status_.process_id);
+            // PM no longer holds it in either of the other cases.
+            if (R_SUCCEEDED(status_.resume_result) ||
+                status_.resume_result == ProcessNotFound ||
+                status_.resume_result == ProcessAlreadyStarted) break;
+        }
     }
-    if (state_ == State::ResumePending) {
-        pmdmntStartProcess(status_.process_id);
-    }
-    if (state_ != State::Unregistered) {
-        pmdmntClearHook(2);
-        eventClose(&event_);
-    }
+    eventClose(&event_);
+    state_ = State::Unregistered;
 }
 
 HenApplicationLaunchStatus ApplicationLaunchHook::status() const {

@@ -465,10 +465,13 @@ Result GameArm::waitForInput() {
         return 0;
     }
 
-    if (!policy_ready_) {
+    if (!policy_ready_ && !layeredfs_binding_table_) {
         // The first R launch stays stock. PM identifies the running title,
         // then its live CodeFS supplies the signed policy for later launches.
         // waitForProcess() gives up when the button is let go before that.
+        // LayeredFS's rtld path needs no policy, so with its binding table
+        // installed the gate is parked for every title; receiveGameMount()
+        // keeps a native launch stock until its policy has been saved.
         capture_pending_ = true;
         capture_attempts_ = 0;
         capture_next_tick_ = 0;
@@ -686,6 +689,19 @@ Result GameArm::receiveGameMount() {
     if (kind != GameRequest::Game) {
         return 0;
     }
+    if (status_.mounts == 0 && !policy_ready_) {
+        // The gate was parked for a title that still needs its policy saved,
+        // which only a stock launch can supply. Release Loader so the game
+        // starts as it would without R, then capture the policy while it
+        // runs.
+        active_title_ = title;
+        active_storage_ = storage;
+        capture_pending_ = true;
+        capture_attempts_ = 0;
+        capture_next_tick_ = 0;
+        trace_.write(GameTracePoint_FirstLaunchCapture);
+        return restoreGate(0, State::WaitProcess);
+    }
     if (status_.mounts == 0) {
         active_title_ = title;
         active_storage_ = storage;
@@ -780,6 +796,19 @@ Result GameArm::capturePolicy() {
     if (R_FAILED(rc)) return rc;
     if (program_id != active_title_) return UnexpectedState;
 
+    // Only a Switch 2 (04) program carries the ACID that
+    // /kaihen/bin/game/exefs.nsp needs. fsp-srv does not reject
+    // GameAttributes on a Switch 1 mount, so saving a 01 program's policy
+    // would leave a Switch 1 ACID in the package and break every later
+    // native launch. A Switch 1 title needs no policy at all: LayeredFS's
+    // rtld serves hbmenu for it.
+    if ((active_title_ >> 56) != 0x04) {
+        trace_.write(GameTracePoint_PolicyCaptureFailed, UnexpectedState, 0);
+        status_.phase = HenGamePhase_WaitingForExit;
+        state_ = State::WaitExit;
+        return 0;
+    }
+
     const u64 now = armGetSystemTick();
     if (capture_next_tick_ && now < capture_next_tick_) return 0;
     capture_next_tick_ = now + armNsToTicks(CaptureIntervalNs);
@@ -795,27 +824,20 @@ Result GameArm::capturePolicy() {
         NcmStorageId_SdCard,
         NcmStorageId_GameCard,
     };
-    // Switch 2 games use GameAttributes (1); Switch 1 games have
-    // content_attributes 0.  Try both so the first stock launch of a
-    // Switch 1 title can still capture its policy for later reuse.
-    const u32 attributes[] = { GameAttributes, 0 };
     for (u8 storage : storages) {
-        for (u32 attr : attributes) {
-            rc = readSignedPolicy(loader_root_, active_title_, storage, attr, &policy);
+        rc = readSignedPolicy(loader_root_, active_title_, storage, GameAttributes, &policy);
+        if (R_SUCCEEDED(rc)) {
+            rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
             if (R_SUCCEEDED(rc)) {
-                rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
-                if (R_SUCCEEDED(rc)) {
-                    rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
-                }
-                if (R_SUCCEEDED(rc)) {
-                    policy_ready_ = true;
-                    active_storage_ = storage;
-                    trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
-                    break;
-                }
+                rc = saveSignedPolicy(filesystem_root_, GamePolicyPath, policy);
+            }
+            if (R_SUCCEEDED(rc)) {
+                policy_ready_ = true;
+                active_storage_ = storage;
+                trace_.write(GameTracePoint_PolicyCaptured, 0, storage);
+                break;
             }
         }
-        if (policy_ready_) break;
     }
     if (policy_ready_ || capture_attempts_ >= CaptureAttempts) {
         if (!policy_ready_) {

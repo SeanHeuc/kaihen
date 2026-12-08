@@ -157,7 +157,9 @@ launch runs the game normally while HEN saves its signed policy to the SD
 card; later launches start hbloader, which runs hbmenu. Only a Switch 2
 (04) program supplies that policy: a Switch 1 game, or a Switch 2 Edition
 running its Switch 1 program, is served through LayeredFS's rtld and needs
-no saved policy.
+no saved policy. A saved policy that is not a Switch 2 program's is ignored,
+so an SD card left with a Switch 1 policy by an older kaiHEN heals itself on
+the next native R launch.
 
 R must be held until the game starts. HEN parks Loader only while R is held
 and no application runs, so R pressed in a game, or let go in the HOME Menu,

@@ -63,6 +63,49 @@ bool isApplicationProgram(u64 program_id) {
     return LayeredFs::isApplicationProgramId(program_id);
 }
 
+/// Whether a signed policy can serve as the donor package: a Switch 2 (04)
+/// program's ACID is signed with RSA-3072, so its signature block is 0x300
+/// bytes, and its ACI0 lists 04 program IDs. A Switch 1 program's policy has
+/// a 0x200 signature block and 01 IDs; mounting it in place of a native
+/// game's code makes Loader reject the launch.
+bool isNativePolicy(const SignedPolicy& policy) {
+    const u8* bytes = policy.bytes;
+    const u32 size = policy.size;
+    // META: the magic, then the ACI and ACID offsets and sizes at 0x70.
+    if (size < 0x80 || std::memcmp(bytes, "META", 4) != 0) {
+        return false;
+    }
+    u32 aci_offset = 0, aci_size = 0, acid_offset = 0, acid_size = 0;
+    std::memcpy(&aci_offset, bytes + 0x70, sizeof(u32));
+    std::memcpy(&aci_size, bytes + 0x74, sizeof(u32));
+    std::memcpy(&acid_offset, bytes + 0x78, sizeof(u32));
+    std::memcpy(&acid_size, bytes + 0x7c, sizeof(u32));
+    if (acid_offset > size || acid_size > size - acid_offset) return false;
+    if (aci_offset > size || aci_size > size - aci_offset) return false;
+
+    // The ACID's signature block comes before its magic.
+    constexpr u32 NativeSignatureSize = 0x300;
+    const u8* acid = bytes + acid_offset;
+    u32 signature_size = 0;
+    for (u32 index = 0; index + 4 <= acid_size; index++) {
+        if (std::memcmp(acid + index, "ACID", 4) == 0) {
+            signature_size = index;
+            break;
+        }
+    }
+    if (signature_size != NativeSignatureSize) return false;
+
+    // ACI0: the magic, a reserved word, then the program ID range.
+    const u8* aci = bytes + aci_offset;
+    for (u32 index = 0; index + 24 <= aci_size; index++) {
+        if (std::memcmp(aci + index, "ACI0", 4) != 0) continue;
+        u64 program_id_max = 0;
+        std::memcpy(&program_id_max, aci + index + 16, sizeof(u64));
+        return (program_id_max >> 56) == 0x04;
+    }
+    return false;
+}
+
 /// The value of a fault trace: the trace point that preceded the fault in the
 /// high half, and that point's value (or the gate step that failed) in the low.
 u32 faultCause(u32 point, u32 value) {
@@ -186,6 +229,14 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
 
     SignedPolicy saved = {};
     Result rc = readSavedPolicy(filesystem_root, GamePolicyPath, &saved);
+    if (R_SUCCEEDED(rc) && !isNativePolicy(saved)) {
+        // A Switch 1 program's policy in the donor package breaks every
+        // native launch. Ignore it, as if the SD had none: the next native R
+        // launch then stays stock and captures a policy of its own, which
+        // replaces both files.
+        trace_.write(GameTracePoint_SavedPolicyRejected);
+        rc = PathNotFound;
+    }
     if (R_SUCCEEDED(rc)) {
         R_TRY(writeExeFsPackage(filesystem_root, GameMainPath, GamePackageFile, saved));
         policy_ready_ = true;
@@ -826,6 +877,10 @@ Result GameArm::capturePolicy() {
     };
     for (u8 storage : storages) {
         rc = readSignedPolicy(loader_root_, active_title_, storage, GameAttributes, &policy);
+        if (R_SUCCEEDED(rc) && !isNativePolicy(policy)) {
+            // Never save a policy the donor package cannot use.
+            rc = UnexpectedState;
+        }
         if (R_SUCCEEDED(rc)) {
             rc = writeExeFsPackage(filesystem_root_, GameMainPath, GamePackageFile, policy);
             if (R_SUCCEEDED(rc)) {

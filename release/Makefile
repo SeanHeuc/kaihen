@@ -8,7 +8,7 @@
 #     kaihen/bin/hen/main        kaiHEN
 #     kaihen/bin/game/main       nx-hbloader
 #     kaihen/bin/attach/subsdk   the attach module that LayeredFS adds to games
-#     kaihen/bootstrap.bin       the native bootstrap, which Civ-Autoloader
+#     kaihen/bin/bootstrap.bin   the native bootstrap, which Civ-Autoloader
 #                                reads from the card
 #     kaihen/lib/                the shared libraries of dynamically linked
 #                                programs
@@ -110,7 +110,7 @@ $(OUNCESHELL)/build/switch2/ounceshell.nro:
 # The zip has two parts:
 #   sdcard/    goes to the SD card as it is: the host copies it whole. The host
 #              also reads kaihen/bin/ro/main during acquisition, and
-#              Civ-Autoloader reads kaihen/bootstrap.bin from the card.
+#              Civ-Autoloader reads kaihen/bin/bootstrap.bin from the card.
 #   licenses/  the licenses of everything in the zip.
 $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
         $(HBMENU)/build/nro/nro/hbmenu.nro $(OUNCESHELL)/build/switch2/ounceshell.nro
@@ -118,7 +118,7 @@ $(RELEASE_ZIP): kaihen $(HBLOADER)/build/clean/main \
 	mkdir -p $(STAGE)/sdcard/kaihen/bin/ro $(STAGE)/sdcard/kaihen/bin/hen \
 		$(STAGE)/sdcard/kaihen/bin/game $(STAGE)/sdcard/kaihen/bin/attach \
 		$(STAGE)/sdcard/kaihen/lib $(STAGE)/sdcard/switch/ounceshell
-	cp bootstrap/build/bootstrap.bin $(STAGE)/sdcard/kaihen/bootstrap.bin
+	cp bootstrap/build/bootstrap.bin $(STAGE)/sdcard/kaihen/bin/bootstrap.bin
 	cp ro/build/main $(STAGE)/sdcard/kaihen/bin/ro/main
 	cp $(HBMENU)/build/nro/nro/hbmenu.nro $(STAGE)/sdcard/hbmenu.nro
 	cp hen/build/main $(STAGE)/sdcard/kaihen/bin/hen/main

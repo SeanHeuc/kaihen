@@ -163,6 +163,7 @@ class HenServer {
     Result requestPluginAction(const HenPluginActionRequest& request);
     void stepPluginAction();
     void beginPluginAction();
+    void publishApplication();
     void finishPluginAction(const PluginLauncher::Outcome& outcome);
     HenPluginActionStatus pluginActionStatus() const;
 
@@ -212,6 +213,11 @@ class HenServer {
     Handle homebrew_processes_[MaxSessions] = {};
     PluginRecord plugins_[HEN_MAX_PLUGINS] = {};
     u32 plugin_count_ = 0;
+    /// The program ID that the plugins were last told (0 for the Home Menu),
+    /// or PublishUnknown, which makes the next step tell every plugin.
+    static constexpr u64 PublishUnknown = ~static_cast<u64>(0);
+    u64 published_program_ = PublishUnknown;
+    u64 application_next_poll_ = 0;
     HenStatus status_ = {};
     KaihenConfig config_ = {};
     GameArm game_ = {};

@@ -128,8 +128,9 @@ the HOME Menu: hbmenu's sessions with the old HEN are gone.
 4. The new HEN replaces RO (`source/ro_reloader.cpp`): it starts
    `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
    the new one. Up to the old RO's end a failure leaves it running.
-5. It reads `kaihen.ini`, installs its own LayeredFS and starts
-   `/kaihen/plugins`.
+5. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
+   in `/kaihen/plugins` as the bootstrap does, without those whose
+   `toolbox.json` has `"auto_start": false`.
 
 When LayeredFS cannot be removed completely, the new HEN runs without mods
 until the console restarts. `/kaihen/hen-reload.txt` has the last reload's

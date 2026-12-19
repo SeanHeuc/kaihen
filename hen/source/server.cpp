@@ -21,6 +21,7 @@
 #include "server.hpp"
 #include "log.hpp"
 #include "plugin_image.hpp"
+#include "../../common/plugin_folder.hpp"
 #include "../../common/sd_writer.hpp"
 
 namespace {
@@ -44,6 +45,8 @@ constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// How often a waiting reload looks whether an application still runs, and a
 /// new HEN whether the old one does.
 constexpr u64 ReloadPollNs = 100000000;
+/// How often HEN asks PM which application runs, to tell the plugins of a change.
+constexpr u64 ApplicationPollNs = 500000000;
 /// How long the new HEN lets the old one take to exit, and then how long it
 /// waits for LayeredFS before it starts the plugins.
 constexpr u64 TakeoverNs = 10000000000;
@@ -52,9 +55,10 @@ constexpr u32 ReloadPluginAttempts = 30;
 /// What the last reload did, for the user.
 constexpr char ReloadFilePath[] = "/kaihen/hen-reload.txt";
 
+/// Hidden names are rejected: they are never plugin folders.
 bool validPluginName(const HenPluginName& name) {
     return name.name[0] && std::memchr(name.name, '\0', sizeof(name.name)) &&
-        !std::strpbrk(name.name, "/\\:");
+        !std::strpbrk(name.name, "/\\:") && !ounce::isHiddenPluginEntry(name.name);
 }
 
 bool isRequest(u32 type) {
@@ -205,6 +209,11 @@ void HenServer::stepBetweenRequests() {
     }
     stepPluginAction();
     stepReloadPlugins();
+    // PM can wait for Loader while an action or game arming holds the gate, so
+    // PM is not asked then.
+    if (!launcher_.busy() && !reloader_.busy() && !game_.holdsLoader()) {
+        publishApplication();
+    }
     if (!launcher_.ownsGate() && layeredfs_.step()) {
         game_.step();
     }
@@ -739,7 +748,50 @@ Result HenServer::adoptPlugin(const HenPluginRecord& plugin, Handle control_sess
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
     plugins_[plugin_count_++] = {name, plugin.process_id, control_session};
+    // The new plugin has not been told the running application yet.
+    published_program_ = PublishUnknown;
     return 0;
+}
+
+/// Tells every plugin the program ID of the running application when it has
+/// changed, or when a plugin was adopted since the last time. PM is asked at
+/// most every ApplicationPollNs. A plugin that does not know the notice answers
+/// BadInput, and that is ignored. A plugin whose control session closed is
+/// removed.
+void HenServer::publishApplication() {
+    // GameArm lends HEN its pm:dmnt session once it has opened the game monitor.
+    if (!serviceIsActive(pmdmntGetServiceSession())) {
+        return;
+    }
+    const u64 now = armGetSystemTick();
+    if (published_program_ != PublishUnknown && now < application_next_poll_) {
+        return;
+    }
+    application_next_poll_ = now + armNsToTicks(ApplicationPollNs);
+
+    // Zero for the Home Menu, and when PM has no application process.
+    u64 program_id = 0;
+    u64 process_id = 0;
+    if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&process_id)) && process_id) {
+        if (R_FAILED(pmdmntGetProgramId(&program_id, process_id))) {
+            program_id = 0;
+        }
+    }
+    if (program_id == published_program_) {
+        return;
+    }
+    published_program_ = program_id;
+
+    // Down from the end, so that removing a plugin leaves the rest in place.
+    for (u32 index = plugin_count_; index > 0; index--) {
+        Service control = {};
+        serviceCreate(&control, plugins_[index - 1].control_session);
+        control.own_handle = false;
+        const Result rc = serviceDispatchIn(&control, HEN_PLUGIN_CONTROL_APPLICATION, program_id);
+        if (rc == KERNELRESULT(ConnectionClosed)) {
+            removePlugin(index - 1);
+        }
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -1473,45 +1525,29 @@ void HenServer::findReloadPlugins() {
     }
 }
 
-/// Lists /kaihen/plugins as the bootstrap does. A missing folder is empty.
+/// Lists the plugins to start, the same way the bootstrap does: loose .nso
+/// files are moved into their folders, and folders with "auto_start": false
+/// are skipped. A missing plugins folder is not an error.
 Result HenServer::listReloadPlugins() {
     reload_plugin_count_ = 0;
-    Service root = {};
-    serviceCreate(&root, fs_root_);
-    root.own_handle = false;
     FsFileSystem sd = {};
-    constexpr u32 OpenSdCardFileSystem = 18;
-    Result rc = serviceDispatch(&root, OpenSdCardFileSystem,
-        .out_num_objects = 1,
-        .out_objects = &sd.s);
+    Result rc = ounce::openPluginSdCard(fs_root_, &sd);
     if (R_FAILED(rc)) {
         return rc;
     }
-    FsDir directory = {};
-    rc = fsFsOpenDirectory(&sd, "/kaihen/plugins", FsDirOpenMode_ReadFiles, &directory);
-    if (R_SUCCEEDED(rc)) {
-        static FsDirectoryEntry entry;
-        while (reload_plugin_count_ < MaxPluginProcesses) {
-            s64 count = 0;
-            rc = fsDirRead(&directory, &count, 1, &entry);
-            if (R_FAILED(rc) || count != 1) {
-                break;
-            }
-            const size_t length = std::strlen(entry.name);
-            if (length <= 4 || length - 4 >= HEN_PLUGIN_NAME_SIZE ||
-                std::strcmp(entry.name + length - 4, ".nso")) {
-                continue;
-            }
-            HenPluginName name = {};
-            std::memcpy(name.name, entry.name, length - 4);
-            // Part of HEN now; the bootstrap skips an old copy too.
-            if (!ounce::samePluginName(name.name, "layeredfs")) {
-                reload_plugins_[reload_plugin_count_++] = name;
-            }
-        }
-        fsDirClose(&directory);
-    }
+    // Static: too large for the stack, and only the main thread calls this.
+    static ounce::PluginFolder folders[MaxPluginProcesses];
+    u32 count = 0;
+    ounce::movePluginsIntoFolders(&sd, nullptr, nullptr);
+    rc = ounce::listPluginFolders(&sd, folders, MaxPluginProcesses, &count);
     fsFsClose(&sd);
+    // Plugins to start are sorted first.
+    for (u32 index = 0; index < count && folders[index].state == ounce::PluginFolderState_Start;
+         index++) {
+        HenPluginName& name = reload_plugins_[reload_plugin_count_++];
+        name = {};
+        std::memcpy(name.name, folders[index].name, sizeof(name.name));
+    }
     return rc == PathNotFound ? 0 : rc;
 }
 

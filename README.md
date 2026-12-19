@@ -4,17 +4,20 @@ kaiHEN (改変) is a homebrew environment and minimal "custom firmware" for Swit
 
 This is the [SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) fork used by
 [Civ-Autoloader](https://github.com/SeanHeuc/civ-autoloader). It is based on
-official 20261201 and the later upstream PR #49 (HEN protocol 14), and carries
-only these changes:
+upstream `main` at `4ca9fe7` (PRs #49, #63, #65, #70, #71 and #73, including
+the plugin-folder rework and the R-at-launch freeze fix) and carries these
+changes on top:
 
 - **Switch 1 / Switch 2 Edition R launch fixes:** a Switch 2 Edition that runs
   its Switch 1 program mounts its `01` code with content attributes 1, and
   Loader may reuse the first CodeFS object address on the second mount. Both
   are fixed in `hen/source/game_arm.cpp`; see
   [ouncebrew/kaihen#47](https://github.com/ouncebrew/kaihen/pull/47).
-- **Switch 1 policy capture:** the first stock R launch of a Switch 1 game
-  mounts its code with content attributes 0. HEN now tries 1 and 0 when it
-  captures the signed policy, so later R launches can use the rtld path.
+- **Switch 1 policy safety:** `capturePolicy()` only captures a policy from a
+  Switch 2 (`04`) program, and `isNativePolicy()` ignores a saved policy that
+  is not a Switch 2 program's. A Switch 1 or Switch 2 Edition R launch uses
+  LayeredFS's rtld path and needs no donor policy; an SD card left with a
+  Switch 1 policy by an older kaiHEN heals itself on the next native R launch.
 - **SD log:** `[log] sd = 1` in `sdmc:/kaihen/config/kaihen.ini` appends HEN's
   log to `sdmc:/kaihen/hen-log.txt`. Off by default. See
   [`hen/README.md`](hen/README.md#configuration).

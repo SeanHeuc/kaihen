@@ -223,7 +223,7 @@ int main() {
 
     const OuncehenFsCodeMapping mapping = {FsPid, FsHeap, FsFree, 4096};
     retained = false;
-    assert(mapFsCode(&owner, FsProcess, mapping, &retained) == 0);
+    assert(mapFsCode(&owner, FsProcess, mapping, &retained, false) == 0);
     assert(retained && g_code_maps == 1 && g_code_permissions == 1);
     assert(findCodeMapping(mapping));
     // Closing the session must not pull code out from under an FS thread.

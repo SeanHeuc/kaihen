@@ -22,6 +22,7 @@ all: build/codefs-view-test build/codefs-scan-test \
      build/codefs-ips-test build/codefs-ips.a64.o \
      build/sd-tree-scan-test build/sd-tree-scan.a64.o \
      build/romfs-compose-test build/romfs-image-test \
+     build/romfs-path-source-test \
      build/fs-arena-test build/fs-arena.a64.o \
      build/sd-file-catalog-test build/sd-file-catalog.a64.o \
      build/romfs-mount-bindings-test build/romfs-mount-bindings.a64.o \
@@ -51,16 +52,19 @@ build/codefs-nso-test: codefs_nso.cpp codefs_nso.hpp \
                        codefs_nso_test.cpp | build
 	$(CXX) $(CXXFLAGS) codefs_nso.cpp codefs_nso_test.cpp -o $@
 
+# (nx2 fork) small, as codefs_ips: a module is read once, when a game starts
 build/codefs-nso.a64.o: codefs_nso.cpp codefs_nso.hpp | build
-	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-ips-test: codefs_ips.cpp codefs_ips.hpp \
                        codefs_ips_test.cpp codefs_nso.hpp | build
 	$(CXX) $(CXXFLAGS) codefs_ips.cpp codefs_ips_test.cpp -o $@
 
+# (nx2 fork) small, for the room read_diag.cpp takes: IPS patches are applied
+# once, when a game starts
 build/codefs-ips.a64.o: codefs_ips.cpp codefs_ips.hpp \
                           codefs_nso.hpp | build
-	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-scan-test: codefs_scan.cpp codefs_scan.hpp codefs_scan_test.cpp \
                         codefs_view.hpp | build
@@ -142,6 +146,14 @@ build/romfs-image-test: romfs_image.cpp romfs_image.hpp romfs_image_test.cpp \
 	    romfs_image_test.cpp resident_package.cpp \
 	    build/romfs-path.host.o -o $@
 
+# (nx2 fork) The image's kept file (romfs_path_source.cpp) with FS's calls
+# faked, several workers and the retire hook at once. The resident's
+# visibility attributes mean nothing to the PC's compiler.
+build/romfs-path-source-test: romfs_path_source.cpp romfs_path_source_test.cpp \
+                              resident_adapter.hpp codefs_identity.hpp | build
+	$(CXX) $(CXXFLAGS) -Wno-attributes -pthread romfs_path_source.cpp \
+	    romfs_path_source_test.cpp -o $@
+
 build/romfs-mount-plan-test: romfs_mount_plan.cpp romfs_mount_plan.hpp \
                              romfs_mount_plan_test.cpp sd_file_catalog.cpp \
                              sd_tree_scan.cpp fs_arena.cpp \
@@ -205,10 +217,11 @@ build/signed-policy.a64.o: signed_policy.cpp signed_policy.hpp \
                            codefs_identity.hpp | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
+# (nx2 fork) -Os: a code mount is made once, when a game starts
 build/codefs-mount.a64.o: codefs_mount.cpp codefs_mount.hpp \
                           codefs_identity.hpp codefs_scan.hpp \
                           signed_policy.hpp | build
-	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -O2 \
+	$(A64_PREFIX)g++ $(SWITCH2_CPU) -mtp=soft -std=gnu++20 -Os \
 	    -Wall -Wextra -Werror -MMD -MP -ffreestanding -fno-builtin \
 	    -fno-exceptions -fno-rtti -fPIE -c $< -o $@
 
@@ -225,12 +238,15 @@ build/codefs-runtime.a64.o: codefs_runtime.cpp codefs_bindings.hpp \
 	    -fno-exceptions -fno-rtti -fPIE -mbranch-protection=bti \
 	    -c $< -o $@
 
+# (nx2 fork) small, for the room read_diag.cpp takes: IPS patches are applied
+# once, when a game starts
 build/codefs-ips-runtime.a64.o: codefs_ips_runtime.cpp codefs_bindings.hpp \
                                 codefs_ips.hpp codefs_nso.hpp fs_arena.hpp | build
-	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
+# (nx2 fork) small, as the IPS code above: a package is read when a game starts
 build/codefs-package.a64.o: codefs_package.cpp codefs_package.hpp | build
-	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
 
 build/codefs-virtual-file.a64.o: codefs_virtual_file.cpp \
                                  codefs_virtual_file.hpp \
@@ -305,6 +321,7 @@ build/storage-bindings-test: storage_bindings.cpp storage_bindings_test.cpp \
 test: all
 	./build/romfs-compose-test
 	./build/romfs-image-test
+	./build/romfs-path-source-test
 	./build/codefs-nso-test
 	./build/codefs-ips-test
 	./build/codefs-view-test
@@ -346,6 +363,16 @@ build/builtin-resident-adapter.o: resident_adapter.cpp \
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -DLAYEREDFS_VERSIONED \
 	    -DLAYEREDFS_BUILTIN -c $< -o $@
 
+# (nx2 fork) small: the resident's code pages are nearly full
+build/builtin-read_diag.o: read_diag.cpp usb_mailbox.hpp resident_adapter.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
+
+build/builtin-romfs_path_source.o: romfs_path_source.cpp resident_adapter.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
+
+build/builtin-romfs_usb_source.o: romfs_usb_source.cpp usb_mailbox.hpp | build
+	$(A64_PREFIX)g++ $(A64_RESIDENT_SMALL_FLAGS) -c $< -o $@
+
 build/builtin-%.o: %.cpp | build
 	$(A64_PREFIX)g++ $(A64_RESIDENT_FLAGS) -c $< -o $@
 
@@ -378,7 +405,8 @@ build/builtin-resident.elf: build/builtin-resident-header.o \
                             build/codefs-bindings.a64.o \
                             build/codefs-directory-view.a64.o \
                             build/codefs-runtime.a64.o \
-                            build/builtin-romfs_path_source.o \
+                            build/builtin-romfs_path_source.o                             build/builtin-romfs_usb_source.o \
+                            build/builtin-read_diag.o \
                             build/codefs-nso.a64.o \
                             build/codefs-ips.a64.o \
                             build/codefs-ips-runtime.a64.o \

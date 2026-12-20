@@ -19,9 +19,14 @@
 // resident. layeredfs_install_plan.cpp installs the resident itself.
 #include "layeredfs_install_plan.hpp"
 
+#include <cstring>
+
 #include "layeredfs_heap_channel.hpp"
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
+#include "nx2_paths.hpp"
+#include "usb_image.hpp"
+#include "diag.hpp"
 #include "../../layeredfs/resident_package.hpp"
 
 using namespace LayeredFsHeapLayout;
@@ -88,8 +93,27 @@ bool LayeredFsInstallation::describeRomfsImage(
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
     if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s) ||
-        !formatLayeredFsRomfsImagePath(program_id, path) ||
-        R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
+        !formatLayeredFsRomfsImagePath(program_id, path))
+        return false;
+    // (nx2 fork, experimental) an image on a USB drive: nx2.ini's
+    // image = usb:/..., one file, served through the mailbox
+    if (UsbImage::isUsbPath(path)) {
+        const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+        u64 size = 0;
+        *layout = {};
+        // (image = net:/...: from a PC, served the same way)
+        const Result opened = config && config->image_net
+            ? UsbImage::openNet(path, config->net_address, config->net_port, &size)
+            : UsbImage::open(path, config ? config->usb_urb : 0,
+                             config ? config->usb_urbs : 0, &size);
+        if (R_FAILED(opened) ||
+            R_FAILED(UsbImage::serve(ro_, fs_process_,
+                                     plan_.heap_source + UsbMailboxOffset,
+                                     plan_.usb_destination)))
+            return false;
+        return LayeredFs::setRomfsImageFile(layout, size);
+    }
+    if (R_FAILED(fsFsGetEntryType(&sd_, path, &type)))
         return false;
 
     *layout = {};
@@ -128,10 +152,68 @@ Result LayeredFsInstallation::openRomfsImagePart(
 bool LayeredFsInstallation::romfsImageReplaces(u64 program_id) {
     char path[LayeredFs::SdTreePathCapacity] = {};
     FsDirEntryType type = FsDirEntryType_Dir;
-    return forwarding_active_ && serviceIsActive(&sd_.s) &&
-           formatLayeredFsRomfsReplacePath(program_id, path) &&
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s)) return false;
+    // (nx2 fork) nx2.ini's replace = 1
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (config && config->replace) return true;
+    if (formatLayeredFsRomfsReplacePath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File)
+        return true;
+    // (nx2 fork) the earlier fork's romfs.whole means the same
+    type = FsDirEntryType_Dir;
+    return formatLayeredFsRomfsWholePath(program_id, path) &&
            R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
            type == FsDirEntryType_File;
+}
+
+bool LayeredFsInstallation::romfsImageWhole(u64 program_id) {
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    FsDirEntryType type = FsDirEntryType_Dir;
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s)) return false;
+    const Nx2Paths::Config* config = Nx2Paths::forTitle(program_id);
+    if (config && config->whole) return true;
+    if (formatLayeredFsRomfsWholePath(program_id, path) &&
+        R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+        type == FsDirEntryType_File)
+        return true;
+    // Beside the image that nx2.ini names on the card: "x.bin" has
+    // "x.whole" (nx2-flow leaves romfs.whole there, with the game's files).
+    if (!config || !config->image[0] || UsbImage::isUsbPath(config->image))
+        return false;
+    const size_t length = std::strlen(config->image);
+    if (length <= 4 || length + 3 > sizeof(path) ||
+        std::memcmp(config->image + length - 4, ".bin", 4))
+        return false;
+    std::memcpy(path, config->image, length - 4);
+    std::memcpy(path + length - 4, ".whole", 7);
+    type = FsDirEntryType_Dir;
+    return R_SUCCEEDED(fsFsGetEntryType(&sd_, path, &type)) &&
+           type == FsDirEntryType_File;
+}
+
+bool LayeredFsInstallation::describeRomfsLayer(
+    u64 program_id, LayeredFs::RomfsImageLayout* layout) {
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    FsFile file = {};
+    if (!layout || !forwarding_active_ || !serviceIsActive(&sd_.s) ||
+        !formatLayeredFsRomfsLayerPath(program_id, path) ||
+        R_FAILED(fsFsOpenFile(&sd_, path, FsOpenMode_Read, &file)))
+        return false;
+    s64 size = 0;
+    const Result result = fsFileGetSize(&file, &size);
+    fsFileClose(&file);
+    *layout = {};
+    return R_SUCCEEDED(result) && size > 0 &&
+           LayeredFs::setRomfsImageFile(layout, static_cast<u64>(size));
+}
+
+Result LayeredFsInstallation::openRomfsLayer(u64 program_id, FsFile* file) {
+    char path[LayeredFs::SdTreePathCapacity] = {};
+    if (!forwarding_active_ || !serviceIsActive(&sd_.s) || !file ||
+        !formatLayeredFsRomfsLayerPath(program_id, path))
+        return InvalidState;
+    return fsFsOpenFile(&sd_, path, FsOpenMode_Read, file);
 }
 
 Result LayeredFsInstallation::writeMetadataCache(const char* sd_path,
@@ -206,7 +288,8 @@ Result LayeredFsInstallation::publishLooseSnapshot(
     const size_t table_size = LayeredFs::overlayTableSize(mount_count);
     u64 table_address = 0;
     u64 next_address = 0;
-    const u64 region_end = plan_.heap_source + HeapExpansion;
+    // (nx2 fork) the USB mailbox takes the region's end
+    const u64 region_end = plan_.heap_source + VersionEndOffset;
     if (!table_size ||
         snapshot->remote_address > region_end ||
         snapshot->byte_count > region_end - snapshot->remote_address ||
@@ -252,6 +335,20 @@ Result LayeredFsInstallation::publishLooseSnapshot(
     }
 
     Result result = 0;
+    // (nx2 fork, diagnostics; diag.hpp) The notes of reads in flight, when
+    // kaihen.ini asks for them: the mailbox's page is mapped and the notes
+    // are cleared there, before the channel below is in use. Their address
+    // goes into the root further down; a failure leaves the notes off and
+    // the view is published as ever.
+    u64 read_notes = 0;
+    if (Diag::readsWanted() &&
+        R_SUCCEEDED(UsbImage::mapPages(ro_, fs_process_,
+                                       plan_.heap_source + UsbMailboxOffset,
+                                       plan_.usb_destination)) &&
+        R_SUCCEEDED(Diag::prepareReads(
+            ro_, fs_process_,
+            plan_.usb_destination + LayeredFs::ReadDiagOffset)))
+        read_notes = plan_.usb_destination + LayeredFs::ReadDiagOffset;
     // Reserve the entire span before any write. Partial writes can never be
     // reused because another FS worker may observe a later request.
     next_version_address_ = next_address;
@@ -268,6 +365,10 @@ Result LayeredFsInstallation::publishLooseSnapshot(
          reinterpret_cast<u64>(before.active) !=
              current_context_address_))
         result = InvalidState;
+    if (R_SUCCEEDED(result) && read_notes)
+        result = writer.write(
+            root_address + offsetof(LayeredFs::ResidentRoot, read_diag),
+            &read_notes, sizeof(read_notes));
     if (R_SUCCEEDED(result))
         result = stageVersionBytes(writer, snapshot->remote_address,
                                    snapshot->bytes, snapshot->byte_count);

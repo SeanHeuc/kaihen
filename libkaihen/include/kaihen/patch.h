@@ -169,6 +169,32 @@ NX_INLINE Result ouncehenReplaceFsHeap(Service* ro, Handle fs_process,
 }
 
 /**
+ * @brief (nx2 fork) Writes bytes into an FS-owned heap allocation.
+ * @param size Number of bytes, at most 4 MiB and within one heap region.
+ * @note For the USB image's window (layeredfs/usb_mailbox.hpp): no compare,
+ *       so only for memory the resident reads after HEN completes a request.
+ */
+NX_INLINE Result ouncehenWriteFsHeap(Service* ro, Handle fs_process,
+                                     u64 address, const void* input,
+                                     size_t size) {
+    if (!ro || !input || !size || size > 0x400000)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    OuncehenCodePatchRange range = {0};
+    Result rc = svcGetProcessId(&range.process_id, fs_process);
+    if (R_FAILED(rc))
+        return rc;
+    range.address = address;
+    range.size = size;
+    return serviceDispatchIn(ro, OuncehenRoWriteFsHeapCommand, range,
+        .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In |
+                         SfBufferAttr_HipcMapTransferAllowsNonSecure},
+        .buffers = {{input, size}},
+        .in_num_handles = 1,
+        .in_handles = {fs_process},
+    );
+}
+
+/**
  * @brief Atomically publishes a new immutable FS-resident context.
  * @param fs_process Borrowed FS process handle.
  * @param address Aligned pointer cell in FS-owned heap memory.
@@ -246,6 +272,35 @@ NX_INLINE Result ouncehenMapFsCode(Service* ro, Handle fs_process,
     mapping.destination = destination;
     mapping.size = size;
     return serviceDispatchIn(ro, OuncehenRoMapFsCodeCommand, mapping,
+        .in_num_handles = 1,
+        .in_handles = {fs_process},
+    );
+}
+
+/**
+ * @brief (nx2 fork) Maps FS-owned heap pages at a free FS address as
+ *        read-write data (a code-memory alias made writable).
+ * @param source Page-aligned FS heap pages that nothing uses.
+ * @param destination Page-aligned free address in FS.
+ * @param size Page-aligned number of bytes.
+ * @note The source becomes inaccessible; FS and RO both reach the pages at
+ *       the destination (ouncehenReadFsHeap, ouncehenWriteFsHeap and
+ *       ouncehenPublishFsContext accept it). For the USB image's mailbox:
+ *       the kernel lets RO map such pages, and never plain heap. The
+ *       mapping stays until FS exits.
+ */
+NX_INLINE Result ouncehenMapFsData(Service* ro, Handle fs_process,
+                                  u64 source, u64 destination, u64 size) {
+    if (!ro || !size || ((source | destination | size) & 0xfff))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    OuncehenFsCodeMapping mapping = {0};
+    Result rc = svcGetProcessId(&mapping.process_id, fs_process);
+    if (R_FAILED(rc))
+        return rc;
+    mapping.source = source;
+    mapping.destination = destination;
+    mapping.size = size;
+    return serviceDispatchIn(ro, OuncehenRoMapFsDataCommand, mapping,
         .in_num_handles = 1,
         .in_handles = {fs_process},
     );

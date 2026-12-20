@@ -100,6 +100,14 @@ enum class RomfsImageRole {
     /// the image's size that no range covers reads the image at the same
     /// offset.
     Base,
+    /// (nx2 fork, romfs.whole) As Base, and no byte of the view is left to
+    /// the game's RomFS: every byte up to virtual_size that no range covers
+    /// and that lies beyond the image's size reads the image from its
+    /// start, in pieces no longer than the image. Those bytes are padding
+    /// between the files a composition appends, or the end of a game's
+    /// RomFS that is longer than the image: they belong to no file, so what
+    /// they hold does not matter, and every read stays inside the image.
+    Whole,
 };
 
 /// Marks the result of nameRomfsImageRanges for ranges it cannot name.
@@ -118,6 +126,8 @@ constexpr std::size_t InvalidRomfsImageRanges = SIZE_MAX;
 /// written, so a caller sizes output with a first call that passes none.
 /// Returns InvalidRomfsImageRanges for ranges that are unsorted or overlap,
 /// and for one that reads outside the image.
+///
+/// virtual_size is the view's size, used by RomfsImageRole::Whole only.
 std::size_t nameRomfsImageRanges(const OverlayRangeSpec* ranges,
                                  std::size_t range_count,
                                  const RomfsImageLayout& layout,
@@ -125,6 +135,7 @@ std::size_t nameRomfsImageRanges(const OverlayRangeSpec* ranges,
                                  std::uint64_t image_object,
                                  RomfsImageRole role,
                                  OverlayRangeSpec* output,
-                                 std::size_t capacity);
+                                 std::size_t capacity,
+                                 std::uint64_t virtual_size = 0);
 
 } // namespace LayeredFs

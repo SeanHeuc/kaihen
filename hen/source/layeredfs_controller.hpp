@@ -23,6 +23,7 @@
 #include "launch_watchdog.hpp"
 #include "sm_proxy.hpp"
 #include "config.hpp"
+#include "layeredfs_snapshot.hpp"
 #include "../../common/hen_reload.h"
 #include "../../layeredfs/codefs_bindings.hpp"
 
@@ -135,4 +136,15 @@ class LayeredFsController {
     bool last_has_image_ = false;
     u32 last_image_parts_ = 0;
     bool last_image_replaces_ = false;
+    /// (nx2 fork) Whether that image is served the fork's own way
+    /// (romfs.whole), and what came of the last launch's view: whether one
+    /// was wanted, its result, whether it was published, the stage it
+    /// stopped at and what building it found.
+    bool last_image_whole_ = false;
+    bool last_view_wanted_ = false;
+    bool last_view_known_ = false;
+    bool last_view_published_ = false;
+    Result last_view_result_ = 0;
+    u32 last_view_stage_ = 0;
+    LayeredFsViewReport last_view_ = {};
 };

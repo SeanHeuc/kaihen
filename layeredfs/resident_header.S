@@ -36,7 +36,7 @@ layeredfsResidentHeader:
     OFFSET(__relocations_end)
 #if defined(LAYEREDFS_BUILTIN)
     .hword 20 /* entries */
-    .hword 26 /* slots */
+    .hword 27 /* slots */
 #else
     .hword 3
     .hword 1
@@ -92,4 +92,5 @@ layeredfsResidentHeader:
     OFFSET(layeredfsFsBlockAllocate)
     OFFSET(layeredfsFsBlockRelease)
     OFFSET(layeredfsFsBlockManager)
+    OFFSET(layeredfsUsbMailbox)
 #endif

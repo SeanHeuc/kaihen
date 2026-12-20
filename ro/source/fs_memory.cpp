@@ -61,6 +61,7 @@ struct CodeMappingRecord {
     RoFsPatchSession* owner;
     Handle process;
     OuncehenFsCodeMapping mapping;
+    bool data;  // (nx2 fork) mapped read-write, not executable
 };
 
 // RO serves these sessions on one thread. Records remain here until an
@@ -191,6 +192,33 @@ Result checkMutableBlock(Handle process, const RoProcessMemoryRequest& request) 
     return 0;
 }
 
+/// (nx2 fork) FS heap, or pages that mapFsCode mapped as data (the USB
+/// mailbox and its window): RO can map those into itself, and plain heap
+/// never (svcMapProcessMemory answers 0xd401 for it).
+Result checkHeapOrDataBlock(Handle process, const RoProcessMemoryRequest& request) {
+    MemoryInfo info = {};
+    u32 page = 0;
+    const Result rc = svcQueryProcessMemory(&info, &page, process, request.address);
+    if (R_FAILED(rc))
+        return rc;
+    if (info.perm != Perm_Rw || info.attr ||
+        request.address < info.addr || request.size > info.size ||
+        request.address - info.addr > info.size - request.size)
+        return RoResult_BadRequest;
+    if (info.type == MemType_Heap)
+        return 0;
+    if (info.type != MemType_ModuleCodeMutable)
+        return RoResult_BadRequest;
+    for (const CodeMappingRecord* record = g_code_mappings; record; record = record->next) {
+        const OuncehenFsCodeMapping& mapping = record->mapping;
+        if (record->data && mapping.process_id == request.process_id &&
+            request.address >= mapping.destination && request.size <= mapping.size &&
+            request.address - mapping.destination <= mapping.size - request.size)
+            return 0;
+    }
+    return RoResult_BadRequest;
+}
+
 Result readFsMemory(Handle process, const RoProcessMemoryRequest& request, void* output, u64 capacity) {
     Result rc = checkFsRequest(process, request, MaximumReadSize, capacity);
     if (R_SUCCEEDED(rc))
@@ -226,13 +254,33 @@ Result readFsHeap(Handle process, const RoProcessMemoryRequest& request,
         return RoResult_BadRequest;
     Result rc = checkFsRequest(process, request, MaximumReadSize, capacity);
     if (R_SUCCEEDED(rc))
-        rc = checkHeapBlock(process, request);
+        rc = checkHeapOrDataBlock(process, request);
     RoMappedRange range;
     if (R_SUCCEEDED(rc))
         rc = roMapProcessRange(process, request.address, request.size, &range);
     if (R_FAILED(rc))
         return rc;
     std::memcpy(output, range.bytes, request.size);
+    return roUnmapProcessRange(process, range);
+}
+
+/// (nx2 fork) Copies input into FS heap memory, at most 4 MiB in one heap
+/// block: the USB image's window and its mailbox words
+/// (layeredfs/usb_mailbox.hpp).
+Result writeFsHeap(Handle process, const RoProcessMemoryRequest& request,
+                   const void* input, u64 capacity) {
+    if (!input)
+        return RoResult_BadRequest;
+    Result rc = checkFsRequest(process, request, MaximumReadSize, capacity);
+    if (R_SUCCEEDED(rc))
+        rc = checkHeapOrDataBlock(process, request);
+    RoMappedRange range;
+    if (R_SUCCEEDED(rc))
+        rc = roMapProcessRange(process, request.address, request.size, &range);
+    if (R_FAILED(rc))
+        return rc;
+    std::memcpy(range.bytes, input, request.size);
+    armDCacheFlush(range.bytes, request.size);
     return roUnmapProcessRange(process, range);
 }
 
@@ -246,7 +294,7 @@ Result publishFsContext(Handle process,
     };
     Result rc = checkFsRequest(process, range, sizeof(u64), sizeof(u64));
     if (R_SUCCEEDED(rc))
-        rc = checkHeapBlock(process, range);
+        rc = checkHeapOrDataBlock(process, range);
     RoMappedRange mapped;
     if (R_SUCCEEDED(rc))
         rc = roMapProcessRange(process, range.address, range.size, &mapped);
@@ -305,8 +353,11 @@ Result replaceFsData(Handle process, const RoProcessMemoryRequest& request,
     return R_FAILED(unmap_result) ? unmap_result : rc;
 }
 
+/// Maps FS heap pages at a free FS address as code memory: executable, or
+/// (nx2 fork, data) read-write data.
 Result mapFsCode(RoFsPatchSession* owner, Handle process,
-                 const OuncehenFsCodeMapping& mapping, bool* retain_process) {
+                 const OuncehenFsCodeMapping& mapping, bool* retain_process,
+                 bool data) {
     constexpr u64 MaximumMappingSize = 0x400000;
     if (!mapping.size || mapping.size > MaximumMappingSize ||
         ((mapping.source | mapping.destination | mapping.size) & (PageSize - 1)) ||
@@ -346,10 +397,11 @@ Result mapFsCode(RoFsPatchSession* owner, Handle process,
 
     // Record ownership before changing permissions. If rollback fails, the
     // mapping and process handle remain available for explicit cleanup.
-    *record = {g_code_mappings, owner, process, mapping};
+    *record = {g_code_mappings, owner, process, mapping, data};
     g_code_mappings = record;
     *retain_process = true;
-    rc = svcSetProcessMemoryPermission(process, mapping.destination, mapping.size, Perm_Rx);
+    rc = svcSetProcessMemoryPermission(process, mapping.destination, mapping.size,
+                                       data ? Perm_Rw : Perm_Rx);
     if (R_FAILED(rc)) {
         const Result rollback = svcUnmapProcessCodeMemory(
             process, mapping.destination, mapping.source, mapping.size);
@@ -566,9 +618,12 @@ Result runMemoryCommand(void* message, const HipcParsedRequest& request,
         header->command_id == OuncehenRoSetFsTextPermissionCommand;
     const bool publish_context =
         header->command_id == OuncehenRoPublishFsContextCommand;
+    const bool write_heap = header->command_id == OuncehenRoWriteFsHeapCommand;  // (nx2 fork)
+    const bool map_data = header->command_id == OuncehenRoMapFsDataCommand;      // (nx2 fork)
     if (!read && !write && !patch_code && !unpatch_code && !query &&
         !read_heap && !replace_heap && !replace_mutable && !map_code &&
-        !unmap_code && !set_text_permission && !publish_context)
+        !unmap_code && !set_text_permission && !publish_context && !write_heap &&
+        !map_data)
         return KAIHEN_RESULT_UNKNOWN_COMMAND;
     header = roGetRequestHeader(message, request, sizeof(RoProcessMemoryRequest));
     if (!header)
@@ -594,7 +649,7 @@ Result runMemoryCommand(void* message, const HipcParsedRequest& request,
         std::memcpy(&mapping, header + 1, sizeof(mapping));
         return unmapFsCode(owner, mapping);
     }
-    if (!roHasRequestShape(request, 1, (replace_heap || replace_mutable) ? 2 : write ? 1 : 0,
+    if (!roHasRequestShape(request, 1, (replace_heap || replace_mutable) ? 2 : (write || write_heap) ? 1 : 0,
                   (patch_code || read || query || read_heap) ? 1 : 0))
         return RoResult_BadRequest;
 
@@ -626,10 +681,10 @@ Result runMemoryCommand(void* message, const HipcParsedRequest& request,
         *static_cast<u8*>(owned_out) = *retain_process ? 1 : 0;
         return rc;
     }
-    if (map_code) {
+    if (map_code || map_data) {
         OuncehenFsCodeMapping mapping;
         std::memcpy(&mapping, header + 1, sizeof(mapping));
-        return mapFsCode(owner, process, mapping, retain_process);
+        return mapFsCode(owner, process, mapping, retain_process, map_data);
     }
 
     RoProcessMemoryRequest args;
@@ -638,6 +693,10 @@ Result runMemoryCommand(void* message, const HipcParsedRequest& request,
         return queryFsMemory(process, args,
                              hipcGetBufferAddress(&request.data.recv_buffers[0]),
                              hipcGetBufferSize(&request.data.recv_buffers[0]));
+    if (write_heap)
+        return writeFsHeap(process, args,
+                           hipcGetBufferAddress(&request.data.send_buffers[0]),
+                           hipcGetBufferSize(&request.data.send_buffers[0]));
     if (read_heap)
         return readFsHeap(process, args,
                           hipcGetBufferAddress(&request.data.recv_buffers[0]),

@@ -88,6 +88,32 @@ struct RangeWriter {
         }
         return true;
     }
+
+    /// (nx2 fork, RomfsImageRole::Whole) Bytes of the view beyond the
+    /// image's size, [start, end): read from the image's start, in pieces
+    /// no longer than the image.
+    bool addBeyond(std::uint64_t start, std::uint64_t end) {
+        while (start < end) {
+            const std::uint64_t left = end - start;
+            const std::uint64_t piece = left < layout.size ? left
+                                                           : layout.size;
+            if (!addImage(start, piece, 0)) return false;
+            start += piece;
+        }
+        return true;
+    }
+
+    /// The bytes of the view that no range covers, [start, end): those
+    /// below the image's size read the image at the same offset, and with
+    /// whole the rest read it from its start.
+    bool addGap(std::uint64_t start, std::uint64_t end, bool whole) {
+        if (start < layout.size && end > start) {
+            const std::uint64_t stop = end < layout.size ? end : layout.size;
+            if (!addImage(start, stop - start, start)) return false;
+            start = stop;
+        }
+        return !whole || addBeyond(start, end);
+    }
 };
 
 bool mapsOriginal(const OverlayRangeSpec& range) {
@@ -190,12 +216,14 @@ std::size_t nameRomfsImageRanges(const OverlayRangeSpec* ranges,
                                  std::uint64_t image_object,
                                  RomfsImageRole role,
                                  OverlayRangeSpec* output,
-                                 std::size_t capacity) {
+                                 std::size_t capacity,
+                                 std::uint64_t virtual_size) {
     if ((!ranges && range_count) || (!output && capacity) || !names.path ||
         !layout.size || !image_object)
         return InvalidRomfsImageRanges;
 
-    const bool base = role == RomfsImageRole::Base;
+    const bool whole = role == RomfsImageRole::Whole;
+    const bool base = whole || role == RomfsImageRole::Base;
     RangeWriter writer = {layout, names, output, capacity};
     // The end of the last range: everything below it is named.
     std::uint64_t covered = 0;
@@ -205,12 +233,9 @@ std::size_t nameRomfsImageRanges(const OverlayRangeSpec* ranges,
             range.size > std::numeric_limits<std::uint64_t>::max() -
                              range.offset)
             return InvalidRomfsImageRanges;
-        if (base && covered < layout.size && range.offset > covered) {
-            const std::uint64_t gap_end =
-                range.offset < layout.size ? range.offset : layout.size;
-            if (!writer.addImage(covered, gap_end - covered, covered))
-                return InvalidRomfsImageRanges;
-        }
+        if (base && range.offset > covered &&
+            !writer.addGap(covered, range.offset, whole))
+            return InvalidRomfsImageRanges;
         if (range.file_object == image_object) {
             if (range.bytes || range.directory ||
                 !writer.addImage(range.offset, range.size, range.file_offset))
@@ -224,8 +249,10 @@ std::size_t nameRomfsImageRanges(const OverlayRangeSpec* ranges,
         }
         covered = range.offset + range.size;
     }
-    if (base && covered < layout.size &&
-        !writer.addImage(covered, layout.size - covered, covered))
+    const std::uint64_t view_end =
+        whole && virtual_size > layout.size ? virtual_size : layout.size;
+    if (base && covered < view_end &&
+        !writer.addGap(covered, view_end, whole))
         return InvalidRomfsImageRanges;
     return writer.count;
 }

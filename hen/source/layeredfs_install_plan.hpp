@@ -35,6 +35,9 @@ struct LayeredFsInstallPlan {
     LayeredFs::TailAddresses tail;
     u64 heap_source;
     u64 executable_destination;
+    /// (nx2 fork, experimental) where the USB mailbox's pages get mapped
+    /// as data, on the first USB title (UsbImage::serve).
+    u64 usb_destination;
     u64 probe_control;
     u64 expected_heap_size;
     u64 codefs_binding_table;
@@ -135,8 +138,20 @@ class LayeredFsInstallation {
                               const LayeredFs::RomfsImageLayout& layout,
                               size_t part, FsFile* file);
     /// True when the title's folder has the file that makes its RomFS image
-    /// replace the game's RomFS (formatLayeredFsRomfsReplacePath).
+    /// replace the game's RomFS (formatLayeredFsRomfsReplacePath), or the
+    /// earlier fork's romfs.whole (nx2 fork).
     bool romfsImageReplaces(u64 program_id);
+    /// (nx2 fork) True when the image is to be served the fork's own way
+    /// (RomfsImageRole::Whole) instead of kaiHEN's (Base): romfs.whole in
+    /// the title's folder or beside the image that nx2.ini names, or
+    /// nx2.ini's whole = 1. It wins over romfs.replace and replace = 1.
+    bool romfsImageWhole(u64 program_id);
+    /// (nx2 fork) The size of the title's romfs.layer.bin, one file, in
+    /// layout; false when it has none.
+    bool describeRomfsLayer(u64 program_id,
+                            LayeredFs::RomfsImageLayout* layout);
+    /// (nx2 fork) Opens the title's romfs.layer.bin for reading.
+    Result openRomfsLayer(u64 program_id, FsFile* file);
     /// Writes a view's metadata cache file (LayeredFsMetadataCacheDirectory).
     Result writeMetadataCache(const char* sd_path, const u8* bytes,
                               size_t size);

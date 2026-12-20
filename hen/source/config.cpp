@@ -69,6 +69,19 @@ bool parseBool(Text value, bool* out) {
     return false;
 }
 
+/// (nx2 fork) The seconds between two heartbeats: 0 (off) or 1 to 3600.
+bool parseSeconds(Text value, u32* out) {
+    if (!value.size || value.size > 4) return false;
+    u32 seconds = 0;
+    for (size_t index = 0; index < value.size; index++) {
+        if (value.data[index] < '0' || value.data[index] > '9') return false;
+        seconds = seconds * 10 + static_cast<u32>(value.data[index] - '0');
+    }
+    if (seconds > 3600) return false;
+    *out = seconds;
+    return true;
+}
+
 /// A button by the name that Atmosphère's override_config.ini uses.
 bool parseButton(Text value, u64* out) {
     struct Button {
@@ -163,6 +176,10 @@ bool applySetting(Text section, Text key, Text value, KaihenConfig* config) {
         return parseButton(value, &config->hbloader_override_button);
     if (section.equals("log") && key.equals("sd"))
         return parseBool(value, &config->log_sd);
+    if (section.equals("diag") && key.equals("heartbeat"))
+        return parseSeconds(value, &config->diag_heartbeat);
+    if (section.equals("diag") && key.equals("reads"))
+        return parseBool(value, &config->diag_reads);
     return true;
 }
 

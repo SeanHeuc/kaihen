@@ -83,3 +83,20 @@ bool formatLayeredFsRomfsImagePath(
 /// contents are not read.
 bool formatLayeredFsRomfsReplacePath(
     u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// (nx2 fork) "/kaihen/contents/<id>/romfs.whole": the earlier fork's name
+/// for romfs.replace, taken as it.
+bool formatLayeredFsRomfsWholePath(
+    u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// (nx2 fork) "/kaihen/contents/<id>/romfs.layer.bin": a second RomFS image,
+/// one file, laid over a romfs.bin that replaces the game's RomFS and under
+/// the loose files (an update kept apart from the base, or a mod packed as
+/// an image).
+bool formatLayeredFsRomfsLayerPath(
+    u64 program_id, char (&output)[LayeredFs::SdTreePathCapacity]);
+
+/// (nx2 fork) The folder a loose file of the catalog was read from: with an
+/// nx2.ini that names loose folders, the one of the file's source offset;
+/// otherwise null, and the file is under formatLayeredFsRomfsRoot.
+const char* layeredFsLooseRoot(u64 program_id, u64 source_offset);

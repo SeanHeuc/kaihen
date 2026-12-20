@@ -3,3 +3,8 @@
 /bootstrap/build/
 /libkaihen/build/
 /attach/build/
+/standin/build/
+/standin/build-sdprobe/
+/standin/build-diag*/
+/standin/build-test/
+/usbms/tool/build/

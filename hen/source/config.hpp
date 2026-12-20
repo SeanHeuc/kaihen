@@ -78,6 +78,12 @@ struct KaihenConfig {
     u64 hbloader_override_button = KaihenButton_R;
     /// [log] sd: append HEN's log to /kaihen/hen-log.txt every two seconds.
     bool log_sd = false;
+    /// (nx2 fork, diagnostics; diag.hpp) [diag] heartbeat: the seconds
+    /// between two lines of /kaihen/heartbeat.txt; zero, the default, is off.
+    u32 diag_heartbeat = 0;
+    /// [diag] reads: with the heartbeat, the LayeredFS resident notes the
+    /// reads it is serving, and the heartbeat writes the slow ones.
+    bool diag_reads = false;
 };
 
 /// What parseKaihenConfig found that it did not use.

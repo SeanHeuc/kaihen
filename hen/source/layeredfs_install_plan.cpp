@@ -25,6 +25,7 @@
 #include "layeredfs_heap_channel.hpp"
 #include "layeredfs_heap_layout.hpp"
 #include "layeredfs_snapshot.hpp"
+#include "usb_image.hpp"
 #include "../../layeredfs/resident_memory_layout.h"
 #include "../../layeredfs/resident_package.hpp"
 
@@ -202,13 +203,18 @@ Result LayeredFsInstallation::prepare(Service* ro, Handle fs_process,
     }
     const u64 future_heap_end = source + HeapExpansion;
     prepare_step_ = LayeredFsPrepareStep::ChooseCodeDestination;
+    // (nx2 fork, experimental) room after the code for the USB mailbox's
+    // data mapping too
     result = LayeredFs::findFsCodeDestination(
-        ro, fs_process, source, future_heap_end, BuiltinCodeSize,
+        ro, fs_process, source, future_heap_end,
+        BuiltinCodeSize + UsbMappingGap + LayeredFs::UsbReserveSize,
         &plan_.executable_destination);
     if (R_FAILED(result)) {
         trigger_.reset();
         return result;
     }
+    plan_.usb_destination =
+        plan_.executable_destination + BuiltinCodeSize + UsbMappingGap;
 
     plan_.heap_source = source;
     next_version_address_ = source + VersionStartOffset;
@@ -348,6 +354,8 @@ bool LayeredFsInstallation::fillResidentSlots(u8* image,
         {ResidentSlot::FsBlockAllocate, text_base + fs.block_allocate},
         {ResidentSlot::FsBlockRelease, text_base + fs.block_release},
         {ResidentSlot::FsBlockManager, text_base + fs.block_manager},
+        // (nx2 fork, experimental) usb_mailbox.hpp
+        {ResidentSlot::UsbMailbox, plan_.usb_destination},
     };
     for (const SlotValue& entry : values) {
         if (!entry.value ||
@@ -837,6 +845,12 @@ Result LayeredFsInstallation::uninstall(Handle storage, s64 pointer_offset,
         region.addr > plan_.heap_source ||
         region.addr + region.size < plan_.heap_source + region_size_)
         return InvalidState;
+    // (nx2 fork) The mailbox's pages (an image on a USB drive or a PC, or
+    // [diag] reads) are part of this region and stay mapped as data at
+    // another address of FS: the region is not plain heap for the next HEN,
+    // whatever the query above says of its start. The carry stays Unusable,
+    // so mods are off until the console restarts.
+    if (UsbImage::pagesMapped()) return InvalidState;
     carry->state = HenLayeredFsCarryState_Reusable;
     carry->region_base = plan_.heap_source;
     carry->region_size = region_size_;

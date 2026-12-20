@@ -53,6 +53,28 @@ struct LayeredFsSnapshot {
     LayeredFsSnapshot* next = nullptr;
 };
 
+/// (nx2 fork) What building a view found, for the status file.
+struct LayeredFsViewReport {
+    /// The last step that was begun (LayeredFsViewStep).
+    u32 step = 0;
+    /// False when the image's header does not fit the image's size.
+    bool header_fits = true;
+    u64 image_size = 0;
+    u64 view_size = 0;
+    u32 ranges = 0;
+};
+enum LayeredFsViewStep : u32 {
+    LayeredFsViewStep_None,
+    LayeredFsViewStep_ImageHeader,
+    LayeredFsViewStep_ImageList,
+    LayeredFsViewStep_Inputs,
+    LayeredFsViewStep_Compose,
+    LayeredFsViewStep_NameFiles,
+    LayeredFsViewStep_NameImage,
+    LayeredFsViewStep_Pack,
+    LayeredFsViewStep_Done,
+};
+
 /// Composes the title's mod files over its RomFS, writes the metadata cache
 /// and builds the view for FS address fs_data_address. The mod files are
 /// the loose files in catalog and the files of the title's romfs.bin, if
@@ -60,12 +82,18 @@ struct LayeredFsSnapshot {
 /// at the same path. With image_replaces the image stands in for the game's
 /// RomFS instead: the loose files are composed over the image, and the view
 /// reads nothing of the game's own. Publication is separate.
+/// (nx2 fork) image_whole, with image_replaces: the fork's own way to serve
+/// the image (RomfsImageRole::Whole): the bytes of the view beyond the image
+/// read the image too. report (may be null) says what was found, such as
+/// an image whose header does not fit its size, which gets no view.
 Result buildLayeredFsSnapshot(LayeredFsInstallation& installation,
                               u64 program_id,
                               const LayeredFsLooseCatalog& catalog,
                               const LayeredFs::RomfsImageLayout* image,
                               bool image_replaces,
+                              bool image_whole,
                               const LayeredFsPreparedRomfs& prepared,
                               FsStorage* base,
                               u64 fs_data_address,
-                              LayeredFsSnapshot** output);
+                              LayeredFsSnapshot** output,
+                              LayeredFsViewReport* report = nullptr);

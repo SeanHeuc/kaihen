@@ -480,6 +480,109 @@ void testBaseRanges() {
            LayeredFs::InvalidRomfsImageRanges);
 }
 
+/// (nx2 fork) Whole: as Base, and every byte of the view beyond the image
+/// reads the image from its start, in pieces no longer than the image.
+void testWholeRanges() {
+    const auto whole = [](const std::vector<OverlayRangeSpec>& ranges,
+                          const StoredImage& image,
+                          std::uint64_t virtual_size) {
+        const std::size_t count = LayeredFs::nameRomfsImageRanges(
+            ranges.data(), ranges.size(), image.layout, image.names, 9,
+            RomfsImageRole::Whole, nullptr, 0, virtual_size);
+        assert(count != LayeredFs::InvalidRomfsImageRanges);
+        std::vector<OverlayRangeSpec> named(count);
+        assert(LayeredFs::nameRomfsImageRanges(
+                   ranges.data(), ranges.size(), image.layout, image.names, 9,
+                   RomfsImageRole::Whole, named.data(), named.size(),
+                   virtual_size) == count);
+        return named;
+    };
+    // Every byte of [0, virtual_size) is in one range, in order, and each
+    // range reads inside the image (or is one of the composition's own).
+    const auto covers = [](const std::vector<OverlayRangeSpec>& named,
+                           const StoredImage& image,
+                           std::uint64_t virtual_size) {
+        std::uint64_t at = 0;
+        for (const OverlayRangeSpec& range : named) {
+            assert(range.offset == at && range.size);
+            if (range.directory == image.names.path) {
+                std::uint64_t part_size = image.layout.size;
+                if (image.layout.part_count) {
+                    std::size_t part = 0;
+                    while (range.name != image.names.parts[part]) part++;
+                    assert(part < image.layout.part_count);
+                    part_size = image.layout.part_sizes[part];
+                }
+                assert(range.file_offset <= part_size &&
+                       range.size <= part_size - range.file_offset);
+            }
+            at += range.size;
+        }
+        assert(at == virtual_size);
+    };
+
+    // No ranges, a view as long as the image: as Base.
+    StoredImage file(std::vector<std::uint8_t>(40, 0xaa), {});
+    std::vector<OverlayRangeSpec> named = whole({}, file, 40);
+    assert(named.size() == 1 && named[0].size == 40 && !named[0].file_offset);
+    named = whole({}, file, 0);
+    assert(named.size() == 1 && named[0].size == 40);
+
+    // A game's RomFS longer than the image: the rest reads the image from
+    // its start, 40 bytes at a time.
+    named = whole({}, file, 130);
+    assert(named.size() == 4);
+    covers(named, file, 130);
+    assert(named[1].offset == 40 && named[1].size == 40 &&
+           !named[1].file_offset && named[1].directory == file.names.path);
+    assert(named[3].offset == 120 && named[3].size == 10 &&
+           !named[3].file_offset);
+
+    // A composition: gaps inside the image read it at the same offset, a
+    // gap across its end is split there, and the padding between and after
+    // the files appended beyond it reads the image's start.
+    const std::uint8_t memory[8] = {};
+    OverlayRangeSpec header = {};
+    header.bytes = memory;
+    header.size = 8;
+    OverlayRangeSpec table = {};
+    table.offset = 48;
+    table.size = 6;
+    table.original_offset = 4;
+    OverlayRangeSpec added = {};
+    added.offset = 60;
+    added.size = 5;
+    added.file_object = 2;
+    named = whole({header, imageRange(20, 4, 20), table, added}, file, 70);
+    covers(named, file, 70);
+    assert(named.size() == 9);
+    assert(named[0].bytes == memory);
+    assert(named[1].offset == 8 && named[1].file_offset == 8);
+    assert(named[3].offset == 24 && named[3].size == 16 &&
+           named[3].file_offset == 24);
+    assert(named[4].offset == 40 && named[4].size == 8 &&
+           !named[4].file_offset && named[4].directory == file.names.path);
+    assert(named[5].offset == 48 && named[5].file_offset == 4);
+    assert(named[6].offset == 54 && named[6].size == 6 &&
+           !named[6].file_offset);
+    assert(named[7].offset == 60 && named[7].file_object == 2);
+    assert(named[8].offset == 65 && named[8].size == 5 &&
+           !named[8].file_offset);
+
+    // The same with the image in parts: each piece stays inside its part.
+    StoredImage parts(std::vector<std::uint8_t>(40, 0xaa), {5, 3, 16});
+    named = whole({header, imageRange(20, 4, 20), table, added}, parts, 130);
+    covers(named, parts, 130);
+    named = whole({}, parts, 41);
+    covers(named, parts, 41);
+    assert(named.size() == 5 && named[4].offset == 40 && named[4].size == 1 &&
+           named[4].name == parts.names.parts[0]);
+
+    // Base leaves the same bytes to the game's storage.
+    named = name({}, file, 9, RomfsImageRole::Base);
+    assert(named.size() == 1);
+}
+
 /// A view as the resident reads it: its ranges first, then the game's own
 /// storage. Counts the bytes that came from the game's storage.
 struct View {
@@ -706,6 +809,7 @@ int main() {
     testHeaderFits();
     testOverlayRanges();
     testBaseRanges();
+    testWholeRanges();
     for (const std::vector<std::size_t>& part_sizes :
          {std::vector<std::size_t>{}, std::vector<std::size_t>{0x60},
           std::vector<std::size_t>{0x51, 0x3f, 1, 0x80}}) {

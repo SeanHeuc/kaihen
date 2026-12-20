@@ -23,6 +23,8 @@
 #include "layeredfs_install_plan.hpp"
 #include "layeredfs_snapshot.hpp"
 #include "layeredfs_view_prep.hpp"
+#include "nx2_paths.hpp"
+#include "usb_image.hpp"
 #include "layeredfs_program_context.hpp"
 #include "../../common/result.hpp"
 #include "../../common/ro_dmnt.h"
@@ -77,7 +79,9 @@ struct OverlayPreparationResources {
 } // namespace
 
 LayeredFsController::LayeredFsController(GameArm& game, SmProxy& sm_proxy)
-    : game_(game), sm_proxy_(sm_proxy) {}
+    : game_(game), sm_proxy_(sm_proxy) {
+    UsbImage::setSmProxy(&sm_proxy);  // (nx2 fork, experimental)
+}
 
 LayeredFsController::~LayeredFsController() {
     closeInstallation();
@@ -91,6 +95,7 @@ void LayeredFsController::closeInstallation() {
 
 void LayeredFsController::setFilesystemRoot(Handle fs_root) {
     fs_root_ = fs_root;
+    UsbImage::setFsRoot(fs_root);  // (nx2 fork, experimental)
 }
 
 void LayeredFsController::setConfig(const KaihenConfig& config) {
@@ -219,11 +224,24 @@ void LayeredFsController::stepApplicationLaunch() {
     launch_watchdog_.setProcess(launch.process_id);
     if (launch.process_id != last_prepared_process_) {
         last_prepared_process_ = launch.process_id;
+        last_view_wanted_ = false;
+        last_view_known_ = false;
+        last_view_ = {};
         const Result result = prepareApplicationOverlay(launch.program_id);
         const HenApplicationLaunchStatus observed =
             application_hook_.status();
         const bool published = R_SUCCEEDED(result) &&
             observed.overlay_stage == OverlayStage_Publish;
+        // (nx2 fork) what came of the view, into the status file: a view
+        // that was not made leaves the game with its own RomFS, and nothing
+        // else on the card says so.
+        if (last_view_wanted_) {
+            last_view_known_ = true;
+            last_view_published_ = published;
+            last_view_result_ = result;
+            last_view_stage_ = static_cast<u32>(observed.overlay_stage);
+            writeStatusFile();
+        }
         application_hook_.recordOverlay(
             R_SUCCEEDED(result) ? OverlayStage_Done : observed.overlay_stage,
             result, observed.overlay_files, published);
@@ -318,6 +336,13 @@ Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     last_has_image_ = has_image;
     last_image_parts_ = static_cast<u32>(image.part_count);
     last_image_replaces_ = image_replaces;
+    // (nx2 fork) romfs.whole (or nx2.ini's whole = 1) wins over
+    // romfs.replace: the image is served the fork's own way.
+    const bool image_whole =
+        image_replaces && installation_->romfsImageWhole(program_id);
+    last_image_whole_ = image_whole;
+    last_view_.image_size = has_image ? image.size : 0;
+    last_view_wanted_ = file_count || has_image;
     writeStatusFile();
     // A title with only a romfs.bin has no loose files but still gets a view.
     if (!file_count && !has_image) return 0;
@@ -345,8 +370,9 @@ Result LayeredFsController::prepareApplicationOverlay(u64 program_id) {
     LayeredFsSnapshot* snapshot = nullptr;
     result = buildLayeredFsSnapshot(
         *installation_, program_id, *resources.catalog,
-        has_image ? &image : nullptr, image_replaces, prepared,
-        &resources.base, installation_->nextVersionAddress(), &snapshot);
+        has_image ? &image : nullptr, image_replaces, image_whole, prepared,
+        &resources.base, installation_->nextVersionAddress(), &snapshot,
+        &last_view_);
     if (R_FAILED(result)) return result;
     if (armGetSystemTick() >= deadline) {
         installation_->discardSnapshot(snapshot);
@@ -487,7 +513,7 @@ void LayeredFsController::checkHealth() {
 
 /// Writes one line that says whether mods are on, and if not, why.
 void LayeredFsController::writeStatusFile() const {
-    char text[256];
+    char text[1536];
     const HenLayeredFsStatus& status = status_;
     int length = 0;
     switch (status.phase) {
@@ -505,12 +531,75 @@ void LayeredFsController::writeStatusFile() const {
             } else if (last_has_image_) {
                 std::snprintf(image, sizeof(image), ", romfs.bin");
             }
+            // (nx2 fork) what the title's nx2.ini changed
+            const Nx2Paths::Config& nx2 = Nx2Paths::last();
+            char paths[96] = "";
+            if (nx2.present) {
+                std::snprintf(paths, sizeof(paths),
+                    "; nx2.ini: %u loose folder%s%s%s%s",
+                    static_cast<unsigned>(nx2.dir_count),
+                    nx2.dir_count == 1 ? "" : "s",
+                    nx2.image[0] ? ", image" : "",
+                    nx2.layer[0] ? ", layer" : "",
+                    nx2.ignored ? ", some lines not understood" : "");
+            }
             length = std::snprintf(text, sizeof(text),
                 "LayeredFS: on\nLast game: mods read from "
-                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s%s)\n",
+                "sdmc:/kaihen/contents/%016lx/ (%u loose RomFS files%s%s%s)\n",
                 last_folder_id_, static_cast<unsigned>(last_loose_files_),
                 image,
-                last_image_replaces_ ? ", replacing the game's RomFS" : "");
+                last_image_whole_
+                    ? ", as the game's whole RomFS (romfs.whole)"
+                    : last_image_replaces_
+                        ? ", replacing the game's RomFS (romfs.replace)" : "",
+                paths);
+            // (nx2 fork) what came of the view
+            if (last_view_known_ && length > 0 &&
+                static_cast<size_t>(length) < sizeof(text) - 2) {
+                static const char* const steps[] = {
+                    "before the view", "reading the image's header",
+                    "listing the image's files", "gathering the mod files",
+                    "composing them over the RomFS", "naming their files",
+                    "naming the image's ranges", "packing the view", "done",
+                };
+                const u32 step = last_view_.step < 9 ? last_view_.step : 0;
+                char view[400];
+                int made = 0;
+                if (last_view_published_)
+                    made = std::snprintf(view, sizeof(view),
+                        "View: made; it is %lu bytes in %u ranges",
+                        last_view_.view_size,
+                        static_cast<unsigned>(last_view_.ranges));
+                else
+                    made = std::snprintf(view, sizeof(view),
+                        "View: NOT made, so the game reads its own RomFS: "
+                        "result 0x%08x at stage %u, %s",
+                        static_cast<unsigned>(last_view_result_),
+                        static_cast<unsigned>(last_view_stage_), steps[step]);
+                if (made > 0 && static_cast<size_t>(made) < sizeof(view) &&
+                    last_view_.image_size)
+                    made += std::snprintf(view + made, sizeof(view) - made,
+                        "; the image is %lu bytes", last_view_.image_size);
+                if (made > 0 && static_cast<size_t>(made) < sizeof(view) &&
+                    !last_view_.header_fits)
+                    std::snprintf(view + made, sizeof(view) - made,
+                        ", and its header does NOT fit that size (an "
+                        "incomplete image?)");
+                length += std::snprintf(text + length, sizeof(text) - length,
+                                        "%s\n", view);
+                if (static_cast<size_t>(length) >= sizeof(text))
+                    length = sizeof(text) - 1;
+            }
+            // (nx2 fork, experimental) the image on a USB drive
+            if (UsbImage::isUsbPath(nx2.image) && length > 0 &&
+                static_cast<size_t>(length) < sizeof(text) - 2) {
+                char usb[1000];
+                UsbImage::describe(usb, sizeof(usb));
+                length += std::snprintf(text + length, sizeof(text) - length,
+                                        "%s\n", usb);
+                if (static_cast<size_t>(length) >= sizeof(text))
+                    length = sizeof(text) - 1;
+            }
         }
         break;
     case HenLayeredFsPhase_Unsafe:

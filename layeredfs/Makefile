@@ -430,5 +430,8 @@ build/fs-plan.a64.o: fs_plan.cpp fs_plan.hpp tail_image.hpp \
 
 builtin-installer: build/codefs-hooks.a64.o build/fs-plan.a64.o
 
+clean:
+	rm -rf build
+
 -include $(wildcard build/*.d)
-.PHONY: all test builtin-image builtin-installer
+.PHONY: all test builtin-image builtin-installer clean

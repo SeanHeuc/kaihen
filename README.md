@@ -4,23 +4,16 @@ kaiHEN (改変) is a homebrew environment and minimal "custom firmware" for Swit
 
 This is the [SeanHeuc/kaihen](https://github.com/SeanHeuc/kaihen) fork used by
 [Civ-Autoloader](https://github.com/SeanHeuc/civ-autoloader). It is based on
-upstream `main` at `4ca9fe7` (PRs #49, #63, #65, #70, #71 and #73, including
-the plugin-folder rework and the R-at-launch freeze fix) and carries these
-changes on top:
+upstream `main` at `94ad64a` (PRs #47, #49, #63, #65, #70, #71, #73 and #78:
+Switch 1 / Switch 2 Edition R launch fixes, the plugin-folder rework with
+`flags/manual.flag`, plugins started by HEN after startup, the game attach
+module with core load and FPS, and the optional SD log) and carries one
+packaging change on top:
 
-- **Switch 1 / Switch 2 Edition R launch fixes:** a Switch 2 Edition that runs
-  its Switch 1 program mounts its `01` code with content attributes 1, and
-  Loader may reuse the first CodeFS object address on the second mount. Both
-  are fixed in `hen/source/game_arm.cpp`; see
-  [ouncebrew/kaihen#47](https://github.com/ouncebrew/kaihen/pull/47).
-- **Switch 1 policy safety:** `capturePolicy()` only captures a policy from a
-  Switch 2 (`04`) program, and `isNativePolicy()` ignores a saved policy that
-  is not a Switch 2 program's. A Switch 1 or Switch 2 Edition R launch uses
-  LayeredFS's rtld path and needs no donor policy; an SD card left with a
-  Switch 1 policy by an older kaiHEN heals itself on the next native R launch.
-- **SD log:** `[log] sd = 1` in `sdmc:/kaihen/config/kaihen.ini` appends HEN's
-  log to `sdmc:/kaihen/hen-log.txt`. Off by default. See
-  [`hen/README.md`](hen/README.md#configuration).
+- **Bootstrap layout:** the release zip puts the native bootstrap at
+  `sdcard/kaihen/bin/bootstrap.bin`, which Civ-Autoloader prefers; upstream's
+  `sdcard/kaihen/bootstrap.bin` is still accepted. `make sdout` uses the same
+  path.
 
 The whole-ROMFS work (nx2-layered, `romfs.whole`, `romfs.layer.bin`,
 `exefs/main.npdm.srs.<hex>`) is kept on the `whole-ROMFS` branch, not on
@@ -40,8 +33,8 @@ There are also various fake kaiHEN downloads going around, so please be careful!
 - `ro/`: an `ldr:ro` service. It maps NROs into its clients' processes,
   publishes JIT code for them, and gives initialized clients a session with
   HEN.
-- `bootstrap/`: the startup program. It starts HEN and the plugins, hands
-  them the sessions they keep, and connects RO to HEN.
+- `bootstrap/`: the startup program. It starts HEN, hands it the sessions it
+  keeps, and connects RO to HEN. HEN starts the plugins once startup is over.
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
@@ -87,6 +80,16 @@ make
 This builds RO (`ro/build/main`), HEN (`hen/build/main`), the bootstrap
 (`bootstrap/build/bootstrap.bin`) and libkaihen (`libkaihen/build/`).
 `make LIBOUNCE=DIR` can build against another libounce.
+
+```sh
+make sdout [BASE_ZIP=path/to/kaiHEN.zip]
+```
+
+writes `sdout/`, everything a console needs laid out as the SD card's root:
+kaiHEN's own binaries and nx-hbloader built here, and nx-hbmenu, OunceShell, the
+shared libraries (`kaihen/lib/`), `kaihen/system.json` and the licenses
+(`kaihen/licenses/`) from a kaiHEN release zip, downloaded once from `BASE_URL`
+(release `BASE_VERSION`) unless `BASE_ZIP` names a local one.
 
 With Docker (or Podman), in the devkit's image.
 

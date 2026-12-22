@@ -2,8 +2,10 @@
 
 HEN is the resident homebrew environment. The native bootstrap starts it
 and hands it the sessions it keeps for the whole boot: the FS proxy root,
-FS's SM session, the process handles for game launches, and the control
-sessions of the plugins. Build it with `make` in kaiHEN (or `make -C hen`);
+FS's SM session and the process handles for game launches. Once startup is
+over, HEN starts the plugins in `/kaihen/plugins` itself, as it does after a
+reload, and writes `/kaihen/plugin-status.txt` (`../libkaihen/PLUGINS.md`).
+Build it with `make` in kaiHEN (or `make -C hen`);
 `sh hen/test.sh` runs its host tests.
 
 One thread serves HEN's IPC and runs game arming as resumable steps. A
@@ -23,7 +25,7 @@ for a missing key or a value that does not parse, HEN uses the default
 | Section | Key | Default | Values |
 | --- | --- | --- | --- |
 | `layeredfs` | `enabled` | `1` | `1`/`true`: HEN installs LayeredFS and games get their mods. `0`/`false`: no mods. |
-| `modules` | `attach` | `0` | `1`: LayeredFS adds kaiHEN's attach module to every Switch 2 game, so that RO holds the game's process handle while it runs and plugins can reach the game (`../attach/README.md`). Turn it on for a plugin that needs it, such as a cheat engine. `0`: games run unchanged. Needs LayeredFS. |
+| `modules` | `attach` | `1` | `1`: LayeredFS adds kaiHEN's attach module to every Switch 2 game, so that RO holds the game's process handle while it runs and plugins can reach the game, and Status Monitor shows the game's cores and frame rate (`../attach/README.md`). `0`: games run unchanged. Needs LayeredFS. |
 | `hbloader` | `override_key` | `R` | The button that, held when a game starts, opens hbmenu: `A`, `B`, `X`, `Y`, `LS`, `RS`, `L`, `R`, `ZL`, `ZR`, `PLUS`, `MINUS`, `DLEFT`, `DUP`, `DRIGHT` or `DDOWN`, as in Atmosphère's `override_config.ini`. Atmosphère's `!` (hbmenu unless the button is held) is not supported. |
 | `log` | `sd` | `0` | `1`/`true`: HEN appends its diagnostics to `sdmc:/kaihen/hen-log.txt` every two seconds. `0`/`false`: no log. |
 
@@ -40,13 +42,14 @@ enabled = 1
 [hbloader]
 override_key = ZR
 
-; Only Ocarina of Time gets the attach module.
+; Every game but Ocarina of Time gets the attach module.
 [game.0400486024dec000]
-attach = 1
+attach = 0
 ```
 
-`[log] sd` keeps a fixed-size log in memory and appends only the new lines
-to `sdmc:/kaihen/hen-log.txt` every two seconds. It is off by default.
+`[log] sd` queues new lines in a fixed-size buffer and appends them to
+`sdmc:/kaihen/hen-log.txt` every two seconds; a log over 1 MiB is started
+afresh at HEN's first write. It is off by default, and nothing is kept then.
 
 ## Control interface
 
@@ -129,8 +132,8 @@ the HOME Menu: hbmenu's sessions with the old HEN are gone.
    `/kaihen/bin/ro/main` beside the running RO, ends that one, and connects to
    the new one. Up to the old RO's end a failure leaves it running.
 5. It reads `kaihen.ini`, installs its own LayeredFS and starts the plugins
-   in `/kaihen/plugins` as the bootstrap does, without those whose
-   `toolbox.json` has `"auto_start": false`.
+   in `/kaihen/plugins` as at boot, without those whose folder has
+   `flags/manual.flag`.
 
 When LayeredFS cannot be removed completely, the new HEN runs without mods
 until the console restarts. `/kaihen/hen-reload.txt` has the last reload's

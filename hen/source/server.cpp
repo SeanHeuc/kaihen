@@ -54,6 +54,8 @@ constexpr u64 TakeoverNs = 10000000000;
 constexpr u32 ReloadPluginAttempts = 30;
 /// What the last reload did, for the user.
 constexpr char ReloadFilePath[] = "/kaihen/hen-reload.txt";
+/// What happened to each plugin at boot, for the user (as the bootstrap writes it).
+constexpr char PluginStatusPath[] = "/kaihen/plugin-status.txt";
 
 /// Hidden names are rejected: they are never plugin folders.
 bool validPluginName(const HenPluginName& name) {
@@ -99,6 +101,7 @@ HenServer::~HenServer() {
     ounce::closeHandle(&reload_client_session_);
     ounce::closeHandle(&reload_client_handle_);
     delete[] reload_plugins_;
+    delete[] boot_status_;
     for (PluginRecord& plugin : plugins_) {
         ounce::closeHandle(&plugin.control_session);
     }
@@ -206,6 +209,9 @@ void HenServer::stepBetweenRequests() {
     if (!startup_plugins_found_ && game_.started() && !game_.holdsLoader() &&
         armGetSystemTick() >= startup_next_attempt_) {
         findStartupPlugins();
+    }
+    if (boot_plugins_taken_ && !boot_plugins_listed_ && startup_plugins_found_) {
+        findBootPlugins();
     }
     stepPluginAction();
     stepReloadPlugins();
@@ -437,6 +443,11 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
             reply.result = releaseControlPort();
         }
         break;
+    case HenControlCommand_TakeBootPlugins:
+        if (!copies) {
+            reply.result = takeBootPlugins();
+        }
+        break;
     case HenControlCommand_CreateServiceManagerSession:
         // A plugin's SM session, on the proxy as a homebrew program's is.
         if (!copies) {
@@ -481,6 +492,17 @@ void HenServer::serveControlCommand(const ReceivedRequest& request, CommandReply
         if (copies == 1 && request.data_size >= sizeof(HenPluginRecord)) {
             HenPluginRecord plugin;
             std::memcpy(&plugin, request.data, sizeof(plugin));
+            if (boot_plugins_taken_) {
+                // The bootstrap starts the plugins after all (startup did not
+                // finish): HEN leaves them to it. Once HEN has listed its own,
+                // a second copy is refused.
+                if (boot_plugins_listed_) {
+                    reply.result = MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+                    break;
+                }
+                boot_plugins_taken_ = false;
+                hen::logWrite("hen boot plugins: started by the bootstrap after all");
+            }
             reply.result = adoptPlugin(plugin, handles[0]);
             reply.keeps_request_handles = R_SUCCEEDED(reply.result);
         }
@@ -662,8 +684,8 @@ Result HenServer::startGameArm(Handle bootstrap_process) {
     if (R_FAILED(rc)) {
         return rc;
     }
-    hen::logWrite("hen game-arm start pid=%llu",
-        static_cast<unsigned long long>(bootstrap_process));
+    hen::logWrite("hen game-arm start (bootstrap process handle 0x%x)",
+        static_cast<unsigned>(bootstrap_process));
     rc = game_.start(root, bootstrap_process);
     if (R_FAILED(rc)) {
         svcCloseHandle(root);
@@ -731,6 +753,22 @@ Result HenServer::releaseControlPort() {
         return rc;
     }
     ounce::closeHandle(&port_);
+    return 0;
+}
+
+/// The bootstrap leaves the plugins that start at boot to HEN, which starts
+/// them once startup is over (see findBootPlugins). Only before startup ends
+/// and before any plugin was adopted: the bootstrap starts them itself when
+/// this fails.
+Result HenServer::takeBootPlugins() {
+    if (fs_root_ == INVALID_HANDLE || sm_session_ == INVALID_HANDLE) {
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
+    if (startup_plugins_found_ || game_.started() || plugin_count_ || boot_plugins_taken_) {
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    }
+    boot_plugins_taken_ = true;
+    hen::logWrite("hen boot plugins: started by HEN after startup");
     return 0;
 }
 
@@ -944,6 +982,12 @@ HenServer::PluginProcess* HenServer::findPluginProcess(const HenPluginName& name
 /// exited already, or the file does not list all of them, the order does not
 /// say which are left: their IDs stay zero.
 void HenServer::findStartupPlugins() {
+    if (boot_plugins_taken_) {
+        // The bootstrap started none: HEN starts them (findBootPlugins), and
+        // plugin-status.txt is still the last boot's until then.
+        startup_plugins_found_ = true;
+        return;
+    }
     char* text = new (std::nothrow) char[PluginStatusCapacity];
     u64 size = 0;
     const Result rc = text ? readPluginStatus(text, &size)
@@ -1526,7 +1570,7 @@ void HenServer::findReloadPlugins() {
 }
 
 /// Lists the plugins to start, the same way the bootstrap does: loose .nso
-/// files are moved into their folders, and folders with "auto_start": false
+/// files are moved into their folders, and folders with flags/manual.flag
 /// are skipped. A missing plugins folder is not an error.
 Result HenServer::listReloadPlugins() {
     reload_plugin_count_ = 0;
@@ -1552,19 +1596,29 @@ Result HenServer::listReloadPlugins() {
 }
 
 /// Starts the listed plugins one after the other, once LayeredFS is
-/// installed, and then writes the report.
+/// installed, and then writes the report: hen-reload.txt after a reload,
+/// plugin-status.txt at boot (boot_plugins_listed_).
 void HenServer::stepReloadPlugins() {
     if (!reload_plugins_ || launcher_.busy() ||
         action_status_.phase == HenPluginActionPhase_Waiting) {
         return;
     }
+    const bool boot = boot_plugins_listed_;
+    // At boot, game arming that has failed never frees the Loader gate again,
+    // and no plugin can be started without it (nor by Start in homebrew): the
+    // rest are recorded as not started, with game arming's result, at once,
+    // rather than tried for minutes.
+    const HenGameStatus game = game_.status();
+    const bool game_failed = boot && game.phase == HenGamePhase_Fault;
     if (reload_plugin_starting_) {
         reload_plugin_starting_ = false;
-        if (action_status_.result == KAIHEN_RESULT_PLUGIN_BUSY &&
+        if (action_status_.result == KAIHEN_RESULT_PLUGIN_BUSY && !game_failed &&
             ++reload_plugin_attempts_ < ReloadPluginAttempts) {
             return;
         }
-        if (R_FAILED(action_status_.result)) {
+        if (boot) {
+            recordBootPluginOutcome(reload_plugins_[reload_plugin_next_]);
+        } else if (R_FAILED(action_status_.result)) {
             reload_status_.plugins_failed++;
         } else {
             reload_status_.plugins_started++;
@@ -1573,23 +1627,193 @@ void HenServer::stepReloadPlugins() {
         reload_plugin_attempts_ = 0;
         return;
     }
-    if (!layeredfs_.settled() && armGetSystemTick() < takeover_deadline_) {
+    // After a reload the plugins wait here for LayeredFS. At boot they are
+    // asked for at once; each start still waits (stepPluginAction) until the
+    // Loader gate is free and LayeredFS is not installing (canPause), so in
+    // practice they start as soon as LayeredFS's installation is done, which
+    // begins the moment game arming is idle. LayeredFS's own steps wait while
+    // a start has the gate. The two never run at the same time.
+    if (!boot && !layeredfs_.settled() && armGetSystemTick() < takeover_deadline_) {
         return;
+    }
+    if (game_failed) {
+        while (reload_plugin_next_ < reload_plugin_count_) {
+            recordBootPlugin(reload_plugins_[reload_plugin_next_++].name,
+                             "not started: kaiHEN's game arming failed", game.phase, game.result);
+        }
+        hen::logWrite("hen boot plugins: game arming failed (0x%x); not started",
+                      static_cast<unsigned>(game.result));
     }
     if (reload_plugin_next_ < reload_plugin_count_) {
         HenPluginActionRequest request = {};
         request.name = reload_plugins_[reload_plugin_next_];
         request.action = HenPluginAction_Start;
-        if (R_SUCCEEDED(requestPluginAction(request))) {
+        const Result rc = requestPluginAction(request);
+        if (R_SUCCEEDED(rc)) {
             reload_plugin_starting_ = true;
         } else {
-            reload_status_.plugins_failed++;
+            if (boot) {
+                recordBootPlugin(request.name.name, "failed to start", 0, rc);
+            } else {
+                reload_status_.plugins_failed++;
+            }
             reload_plugin_next_++;
         }
         return;
     }
     delete[] reload_plugins_;
     reload_plugins_ = nullptr;
+    if (boot) {
+        writeBootPluginStatus();
+        return;
+    }
     reload_status_.phase = HenReloadPhase_Finished;
     writeReloadFile();
+}
+
+//-----------------------------------------------------------------------------
+// Boot plugins, started by HEN once startup is over
+//-----------------------------------------------------------------------------
+
+/// Lists the plugins to start at boot, as the bootstrap did (loose .nso files
+/// moved into their folders, flags/manual.flag skipped, load_priority
+/// order), records the ones that are not started, and hands the rest to
+/// stepReloadPlugins, which starts them one after the other at once. Called
+/// once, as soon as game arming runs (right after the bootstrap ends), with no
+/// game launch needed.
+void HenServer::findBootPlugins() {
+    boot_plugins_listed_ = true;
+    boot_status_ = new (std::nothrow) char[PluginStatusCapacity];
+    boot_status_size_ = 0;
+    reload_plugins_ = new (std::nothrow) HenPluginName[MaxPluginProcesses];
+    reload_plugin_count_ = 0;
+    reload_plugin_next_ = 0;
+    reload_plugin_attempts_ = 0;
+    reload_plugin_starting_ = false;
+    if (!reload_plugins_) {
+        hen::logWrite("hen boot plugins: out of memory");
+        writeBootPluginStatus();
+        return;
+    }
+
+    // Static: too large for the stack, and only the main thread calls this.
+    static ounce::PluginFolder folders[MaxPluginProcesses];
+    u32 count = 0;
+    Result rc = 0;
+    for (u32 attempt = 0; attempt < ReadAttempts; attempt++) {
+        if (attempt) {
+            svcSleepThread(ReadRetryNs);
+        }
+        FsFileSystem sd = {};
+        rc = ounce::openPluginSdCard(fs_root_, &sd);
+        if (R_FAILED(rc)) {
+            continue;
+        }
+        if (!attempt) {
+            ounce::movePluginsIntoFolders(&sd, bootPluginMoveFailed, this);
+        }
+        count = 0;
+        rc = ounce::listPluginFolders(&sd, folders, MaxPluginProcesses, &count);
+        fsFsClose(&sd);
+        if (R_SUCCEEDED(rc) || rc == PathNotFound) {
+            break;
+        }
+    }
+    if (R_FAILED(rc) && rc != PathNotFound) {
+        hen::logWrite("hen boot plugins: /kaihen/plugins read 0x%x", static_cast<unsigned>(rc));
+    }
+    // Whatever was listed is started, even if reading the folder failed partway.
+    for (u32 index = 0; index < count; index++) {
+        const ounce::PluginFolder& folder = folders[index];
+        switch (folder.state) {
+        case ounce::PluginFolderState_Start: {
+            HenPluginName& name = reload_plugins_[reload_plugin_count_++];
+            name = {};
+            std::memcpy(name.name, folder.name, sizeof(name.name));
+            name.name[sizeof(name.name) - 1] = '\0';
+            break;
+        }
+        case ounce::PluginFolderState_Manual:
+            recordBootPlugin(folder.name, "not started: flags/manual.flag (started by hand only)", 0, 0);
+            break;
+        case ounce::PluginFolderState_NoExecutable:
+            recordBootPlugin(folder.name, "not started: no <name>.nso in its folder", 0, 0);
+            break;
+        case ounce::PluginFolderState_BadExecutable:
+            recordBootPlugin(folder.name, "not started: <name>.nso is incomplete or not an NSO", 0, 0);
+            break;
+        default:
+            recordBootPlugin(folder.name, "not started: the folder name is too long", 0, 0);
+            break;
+        }
+    }
+    hen::logWrite("hen boot plugins: %u to start", static_cast<unsigned>(reload_plugin_count_));
+    if (!reload_plugin_count_) {
+        delete[] reload_plugins_;
+        reload_plugins_ = nullptr;
+        writeBootPluginStatus();
+    }
+}
+
+void HenServer::bootPluginMoveFailed(void* context, const char* name, Result rc) {
+    static_cast<HenServer*>(context)->recordBootPlugin(
+        name, "not started: its .nso could not be moved into its folder", 0, rc);
+}
+
+/// Adds "<name>: <text>" to plugin-status.txt, with the stage and result when
+/// the result is a failure, in the bootstrap's format.
+void HenServer::recordBootPlugin(const char* name, const char* text, u32 stage, Result result) {
+    if (!boot_status_ || boot_status_size_ >= ounce::MaxStatusSize) {
+        return;
+    }
+    char* out = boot_status_ + boot_status_size_;
+    const size_t room = ounce::MaxStatusSize + 1 - boot_status_size_;
+    int length = R_FAILED(result)
+        ? std::snprintf(out, room, "%s: %s (stage %08x, result 0x%08x)\n", name, text,
+                        static_cast<unsigned>(stage), static_cast<unsigned>(result))
+        : std::snprintf(out, room, "%s: %s\n", name, text);
+    if (length < 0) {
+        return;
+    }
+    boot_status_size_ += static_cast<size_t>(length) < room ? static_cast<size_t>(length) : room - 1;
+}
+
+/// The outcome of the last start, as the bootstrap words it.
+void HenServer::recordBootPluginOutcome(const HenPluginName& name) {
+    const HenPluginActionStatus& status = action_status_;
+    const char* text = "failed to start";
+    if (status.process_id) {
+        switch (status.outcome) {
+        case HenPluginOutcome_Published:
+            text = "running; HEN lists its service";
+            break;
+        case HenPluginOutcome_NotReady:
+            text = "running, but not ready after 5 seconds; its service is not listed";
+            break;
+        case HenPluginOutcome_TooManyServices:
+            text = "running; its service is not listed, because HEN lists 16 already";
+            break;
+        default:
+            text = "running";
+            break;
+        }
+    } else if (status.result == KAIHEN_RESULT_PLUGIN_BUSY) {
+        text = "not started: a game or program was still being loaded";
+    }
+    recordBootPlugin(name.name, text, status.process_id ? 0 : status.stage,
+                     status.process_id ? 0 : status.result);
+    hen::logWrite("hen boot plugin %s: %s (0x%x)", name.name, text,
+                  static_cast<unsigned>(status.result));
+}
+
+void HenServer::writeBootPluginStatus() {
+    const size_t size = boot_status_ ? boot_status_size_ : 0;
+    SdWriter writer;
+    if (R_SUCCEEDED(writer.begin(fs_root_, PluginStatusPath, size)) &&
+        (!size || R_SUCCEEDED(writer.write(boot_status_, size)))) {
+        writer.finish();
+    }
+    delete[] boot_status_;
+    boot_status_ = nullptr;
+    boot_status_size_ = 0;
 }

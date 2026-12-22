@@ -33,7 +33,7 @@ void testDefaults() {
     KaihenConfigProblems problems;
     const KaihenConfig config = parse("", &problems);
     assert(config.layeredfs_enabled);
-    assert(!config.modules_attach);
+    assert(config.modules_attach);
     assert(config.hbloader_override_button == KaihenButton_R);
     assert(!config.log_sd);
     assert(!problems.malformed_lines && !problems.invalid_values);
@@ -140,7 +140,7 @@ void testModulesAndGames() {
         "[game.zz00486024dec000]\n"
         "attach = maybe\n",
         &problems);
-    assert(!config.modules_attach && config.game_count == 1);
+    assert(config.modules_attach && config.game_count == 1);   // (the default: on)
     assert(problems.ignored_game_sections == 2 && !problems.invalid_values);
 
     // Sections beyond the limit are ignored.
